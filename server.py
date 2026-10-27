@@ -9,17 +9,17 @@ import re
 import shutil
 import tempfile
 import uuid
+from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 import pdfplumber
 from cachetools import TTLCache
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
-from starlette.concurrency import run_in_threadpool
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 JOB_TTL_SECONDS = 15 * 60
@@ -33,12 +33,142 @@ logger = logging.getLogger("ledgerly.processing")
 _jobs: TTLCache = TTLCache(maxsize=1000, ttl=JOB_TTL_SECONDS)
 _workdirs: dict[str, str] = {}
 
+_HEADER_ALIASES = {
+    'transaction_date': (
+        'transaction_date', 'Tran Date', 'Trx. Date', 'Transaction Date',
+        'Op. Date', 'Txn Date', 'Trn Dt', 'Date', 'Transaction Dt',
+    ),
+    'value_date': (
+        'value_date', 'Value Date', 'ValueDate', 'Clearing Date', 'Value Dt',
+        'Effective Date',
+    ),
+    'description': (
+        'description', 'Tran Particulars', 'Particulars', 'Transaction Details',
+        'Narration', 'Transaction Description', 'Transaction Detail', 'Details', 'Memo',
+    ),
+    'reference': (
+        'reference', 'Instrument Id', 'Instrument ID', 'CHQ NO', 'Cheque No',
+        'Cheque Number', 'Reference No', 'Ref No', 'TXN', 'TXN NO',
+        'Transaction ID', 'Transaction Reference',
+    ),
+    'debit': (
+        'debit', 'Dr', 'Withdrawal', 'Withdrawals', 'Amount Debited',
+        'Money Out', 'OUT', 'Debit Amount', 'Debit Amt', 'Expense',
+    ),
+    'credit': (
+        'credit', 'Cr', 'Deposit', 'Deposits', 'Amount Credited',
+        'Money In', 'IN', 'Credit Amount', 'Credit Amt', 'Income',
+    ),
+    'balance': (
+        'balance', 'Running Balance', 'Available Balance', 'Closing Balance',
+        'TOTAL BALANCE', 'Account Balance', 'Balance Amount',
+        'Closing Balance Amount',
+    ),
+    'currency': ('currency', 'Ccy', 'Currency Code'),
+    'transaction_type': ('Transaction Type', 'Txn Type', 'Type', 'Channel'),
+    'branch': ('Branch', 'Branch Name', 'Branch Code'),
+}
+
+
+def _normalize_header(value):
+    return ''.join(char for char in str(value).lower() if char.isalnum())
+
+
+_CANONICAL_HEADERS = {
+    _normalize_header(alias): canonical
+    for canonical, aliases in _HEADER_ALIASES.items()
+    for alias in (canonical, *aliases)
+}
+
+
+def _header_fields(words):
+    fields = {}
+    max_width = min(4, len(words))
+    for width in range(max_width, 0, -1):
+        for start in range(len(words) - width + 1):
+            label = ' '.join(word['text'] for word in words[start:start + width])
+            canonical = _CANONICAL_HEADERS.get(_normalize_header(label))
+            if canonical and (canonical not in fields or canonical == 'balance'):
+                fields[canonical] = (
+                    words[start]['x0'] + words[start + width - 1]['x1']
+                ) / 2
+    return fields
+
+
+def _pdf_word_rows(words, tolerance=3):
+    rows = []
+    current = []
+    current_top = None
+    for word in sorted(words, key=lambda item: (item['top'], item['x0'])):
+        if current_top is None or abs(word['top'] - current_top) <= tolerance:
+            current.append(word)
+            current_top = word['top'] if current_top is None else (current_top + word['top']) / 2
+        else:
+            rows.append(sorted(current, key=lambda item: item['x0']))
+            current = [word]
+            current_top = word['top']
+    if current:
+        rows.append(sorted(current, key=lambda item: item['x0']))
+    return rows
+
+
+def _find_pdf_column_headers(page_words):
+    for words in page_words:
+        rows = _pdf_word_rows(words)
+        for row in rows:
+            fields = _header_fields(row)
+            if all(name in fields for name in ('transaction_date', 'value_date', 'debit', 'credit', 'balance')):
+                return fields, row[0]['top']
+
+    for words in page_words:
+        rows = _pdf_word_rows(words)
+        for start_index in range(max(0, len(rows) - 2)):
+            header_rows = rows[start_index:start_index + 3]
+            if not header_rows or header_rows[0][0]['top'] > 500:
+                continue
+            band = [word for row in header_rows for word in row]
+            labels = [(word['text'].lower().rstrip(':'), (word['x0'] + word['x1']) / 2, word['top']) for word in band]
+            fields = {}
+            on_word = next((item for item in labels if item[0] == 'on'), None)
+            clearing_word = next((item for item in labels if item[0] == 'clearing'), None)
+            date_words = [item for item in labels if item[0] == 'date']
+            if on_word and date_words:
+                txn_date_word = min(date_words, key=lambda item: abs(item[1] - on_word[1]))
+                fields['transaction_date'] = (on_word[1] + txn_date_word[1]) / 2
+                if clearing_word and len(date_words) > 1:
+                    remaining_dates = [item for item in date_words if item != txn_date_word]
+                    value_date_word = min(remaining_dates, key=lambda item: abs(item[1] - clearing_word[1]))
+                    fields['value_date'] = (clearing_word[1] + value_date_word[1]) / 2
+
+            for canonical, label_set in {
+                'description': {'particulars', 'description', 'details'},
+                'credit': {'in', 'credit', 'cr'},
+                'debit': {'out', 'debit', 'dr'},
+                'balance': {'balance'},
+            }.items():
+                matches = [item for item in labels if item[0] in label_set]
+                if matches:
+                    fields[canonical] = matches[-1][1] if canonical == 'balance' else matches[0][1]
+
+            if all(name in fields for name in ('transaction_date', 'value_date', 'debit', 'credit', 'balance')):
+                return fields, header_rows[0][0]['top']
+    return {}, None
+
 
 def _cleanup_expired_workdirs():
     for job_id, workdir in list(_workdirs.items()):
         if _jobs.get(job_id) is None:
             shutil.rmtree(workdir, ignore_errors=True)
             _workdirs.pop(job_id, None)
+
+
+def _set_job_progress(job_id, stage, progress, message):
+    job = _jobs.get(job_id)
+    if job is None:
+        return
+    job['stage'] = stage
+    job['progress'] = max(0, min(100, int(progress)))
+    job['message'] = message
 
 BASE_HTML = """<!doctype html>
 <html lang="en">
@@ -99,6 +229,65 @@ BASE_HTML = """<!doctype html>
   .kpi .k-label {{ color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.06em; font-weight:700; }}
   .kpi .k-value {{ font-family:ui-monospace,monospace; font-size:20px; font-weight:600; margin-top:6px; }}
   .kpi .k-sub {{ color:var(--muted); font-size:12.5px; margin-top:4px; }}
+    .analysis-head {{ display:flex; align-items:flex-end; justify-content:space-between; gap:20px; margin-bottom:22px; }}
+    .analysis-head h1 {{ margin-bottom:4px; }}
+    .analysis-head .lead {{ margin-bottom:0; }}
+    .analysis-meta {{ color:var(--muted); font-size:12px; font-family:ui-monospace,monospace; }}
+    .analysis-kpis {{ grid-template-columns:repeat(4,minmax(0,1fr)); margin:0 0 18px; }}
+    .analysis-kpis .kpi {{ min-width:0; border-radius:8px; box-shadow:none; }}
+    .analysis-layout {{ display:grid; grid-template-columns:minmax(0,1.65fr) minmax(270px,1fr); gap:16px; align-items:stretch; }}
+    .analysis-side {{ display:grid; gap:16px; grid-template-rows:1fr 1fr; }}
+    .chart-panel {{ min-width:0; padding:18px 20px; background:#fff; border:1px solid var(--line); border-radius:8px; }}
+    .chart-panel h2 {{ margin:0; font:700 17px ui-sans-serif,system-ui,sans-serif; letter-spacing:0; }}
+    .chart-caption {{ margin:3px 0 12px; color:var(--muted); font-size:12px; }}
+    .chart-svg {{ display:block; width:100%; height:auto; overflow:visible; }}
+    .chart-legend {{ display:flex; flex-wrap:wrap; gap:14px; color:var(--ink-2); font-size:12px; }}
+    .chart-legend span {{ display:inline-flex; align-items:center; gap:6px; }}
+    .legend-swatch {{ width:9px; height:9px; border-radius:2px; display:inline-block; }}
+    .chart-controls {{ display:flex; flex-wrap:wrap; gap:8px; margin:0 0 8px; }}
+    .chart-controls label {{ display:inline-flex; align-items:center; gap:6px; padding:5px 8px; border:1px solid var(--line); border-radius:5px; background:#fff; color:var(--ink-2); font-size:11px; font-weight:700; cursor:pointer; }}
+    .chart-controls input {{ width:14px; height:14px; margin:0; accent-color:var(--green-2); }}
+    .chart-controls .legend-swatch {{ width:8px; height:8px; }}
+    .analysis-table {{ margin-top:18px; }}
+    .analysis-table table {{ min-width:620px; }}
+    .empty-analysis {{ padding:30px 24px; border:1px dashed var(--line-2); border-radius:8px; background:rgba(255,255,255,.82); }}
+    .empty-analysis h2 {{ margin-top:0; }}
+    .visualization-grid {{ display:grid; grid-template-columns:minmax(0,1.5fr) minmax(280px,1fr); gap:16px; margin-top:16px; }}
+    .visualization-grid .wide {{ grid-column:1 / -1; }}
+    .entry-shell {{ max-width:1200px; margin:0 auto; }}
+    body:has(.entry-shell)::after {{ opacity:.08; }}
+    .entry-topline {{ display:flex; align-items:center; justify-content:space-between; gap:16px; padding:6px 0 20px; color:var(--muted); font-size:12px; }}
+    .live-mark {{ display:inline-flex; align-items:center; gap:8px; text-transform:uppercase; font-weight:700; }}
+    .live-mark i {{ width:8px; height:8px; border-radius:50%; background:#4d8d69; box-shadow:0 0 0 4px #dceee2; }}
+    .entry-intro {{ max-width:760px; padding:20px 0 26px; animation:entry-rise .55s ease-out both; }}
+    .entry-intro h1 {{ max-width:720px; margin-bottom:12px; font-size:44px; line-height:1.04; }}
+    .entry-intro .lead {{ max-width:660px; }}
+    .entry-actions {{ display:flex; align-items:center; flex-wrap:wrap; gap:12px; margin-top:22px; }}
+    .entry-note {{ color:var(--muted); font-size:12px; }}
+    .scenario-board {{ overflow:hidden; background:#fff; border:1px solid var(--line); border-radius:10px; box-shadow:0 18px 45px -35px rgba(18,50,34,.5); animation:entry-rise .65s .08s ease-out both; }}
+    .scenario-top {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:15px 20px; border-bottom:1px solid var(--line); }}
+    .scenario-title {{ display:flex; align-items:center; gap:10px; color:var(--ink); font-size:14px; font-weight:750; }}
+    .scenario-tag {{ padding:5px 8px; border-radius:4px; background:#fdf1de; color:#8d5508; font-size:10px; font-weight:800; letter-spacing:.04em; text-transform:uppercase; }}
+    .scenario-period {{ color:var(--muted); font-size:12px; }}
+    .scenario-stats {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-bottom:1px solid var(--line); }}
+    .scenario-stat {{ min-width:0; padding:16px 20px; border-right:1px solid var(--line); }}
+    .scenario-stat:last-child {{ border-right:0; }}
+    .scenario-stat span {{ display:block; color:var(--muted); font-size:11px; font-weight:700; text-transform:uppercase; }}
+    .scenario-stat strong {{ display:block; margin-top:6px; color:var(--ink); font:600 21px ui-monospace,monospace; white-space:nowrap; }}
+    .scenario-stat small {{ display:block; margin-top:3px; color:var(--muted); font-size:11px; }}
+    .scenario-charts {{ display:grid; grid-template-columns:minmax(0,1.6fr) minmax(250px,.8fr); gap:0; }}
+    .scenario-chart {{ min-width:0; padding:18px 20px; }}
+    .scenario-chart + .scenario-chart {{ border-left:1px solid var(--line); }}
+    .scenario-chart h2 {{ margin:0; font:700 14px ui-sans-serif,system-ui,sans-serif; letter-spacing:0; }}
+    .scenario-chart p {{ margin:3px 0 10px; color:var(--muted); font-size:11px; }}
+    .scenario-footer {{ display:flex; align-items:center; justify-content:space-between; gap:16px; padding:13px 20px; background:#f8faf8; border-top:1px solid var(--line); color:var(--muted); font-size:11px; }}
+    .entry-lower {{ display:grid; grid-template-columns:1.2fr 1fr 1fr; gap:20px; margin-top:26px; padding:20px 0 4px; border-top:1px solid var(--line); }}
+    .entry-lower h2 {{ margin:0 0 6px; font:750 14px ui-sans-serif,system-ui,sans-serif; letter-spacing:0; }}
+    .entry-lower p {{ margin:0; color:var(--muted); font-size:12px; }}
+    .entry-lower a {{ display:inline-block; margin-top:9px; font-size:12px; font-weight:700; }}
+    .flow-step {{ display:flex; align-items:center; gap:9px; margin-top:10px; color:var(--ink-2); font-size:12px; font-weight:650; }}
+    .flow-step b {{ display:grid; place-items:center; width:22px; height:22px; border-radius:50%; background:#e7f2ec; color:var(--green); font-size:11px; }}
+    @keyframes entry-rise {{ from {{ opacity:0; transform:translateY(12px); }} to {{ opacity:1; transform:translateY(0); }} }}
   .table-wrap {{ overflow-x:auto; border:1px solid var(--line); border-radius:14px; background:#fff; box-shadow:var(--shadow); }}
   table {{ width:100%; border-collapse:collapse; min-width:820px; font-size:14px; }}
   thead th {{ text-align:left; padding:12px 14px; background:var(--green-lite); color:var(--ink); font-weight:700; border-bottom:1px solid var(--line); white-space:nowrap; }}
@@ -129,6 +318,15 @@ BASE_HTML = """<!doctype html>
     .processing-shell .lead {{ margin:0 auto 18px; }}
     .processing-progress {{ width:min(100%,320px); height:5px; margin:24px auto 0; overflow:hidden; border-radius:999px; background:var(--green-lite); }}
     .processing-progress::after {{ content:""; display:block; width:40%; height:100%; border-radius:inherit; background:var(--green-3); animation:ledgerly-progress 1.6s ease-in-out infinite; }}
+    .stage-list {{ display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin:24px 0 0; padding:0; list-style:none; }}
+    .stage-list li {{ padding:9px 5px; border-top:3px solid var(--line-2); color:var(--muted); font-size:12px; font-weight:700; text-align:center; }}
+    .stage-list li.is-current {{ border-color:var(--green-3); color:var(--green); }}
+    .stage-list li.is-done {{ border-color:var(--green); color:var(--ink-2); }}
+    .stage-list li.is-failed {{ border-color:var(--red); color:var(--red); }}
+    .stage-meter {{ width:min(100%,420px); height:8px; margin:18px auto 0; border:0; border-radius:99px; overflow:hidden; background:var(--green-lite); }}
+    .stage-meter::-webkit-progress-bar {{ background:var(--green-lite); }}
+    .stage-meter::-webkit-progress-value {{ background:var(--green-3); transition:width .25s ease; }}
+    .stage-meter::-moz-progress-bar {{ background:var(--green-3); }}
     .page-loader {{ position:fixed; inset:0; z-index:1000; display:grid; place-items:center; padding:24px; background:rgba(246,249,247,.96); opacity:1; visibility:visible; transition:opacity .2s ease,visibility .2s ease; }}
     #page-loader.page-loader.is-hidden {{ display:none; opacity:0; visibility:hidden; pointer-events:none; }}
     .page-loader-inner {{ display:grid; justify-items:center; gap:14px; text-align:center; color:var(--ink-2); font-size:14px; font-weight:600; }}
@@ -137,7 +335,7 @@ BASE_HTML = """<!doctype html>
     .page-loader-mark img {{ width:92px; height:92px; object-fit:contain; border-radius:50%; background:#fff; }}
     @keyframes ledgerly-spin {{ to {{ transform:rotate(360deg); }} }}
     @keyframes ledgerly-progress {{ 0% {{ transform:translateX(-110%); }} 100% {{ transform:translateX(360%); }} }}
-    @media (max-width:720px) {{ .app-sidebar {{ top:60px; width:min(280px,84vw); }} main {{ padding:28px 16px 64px; }} .header-inner {{ padding:9px 14px; }} .brand .tag {{ display:none; }} .table-wrap {{ overflow-x:auto; }} table {{ min-width:760px; }} }}
+    @media (max-width:720px) {{ .app-sidebar {{ top:60px; width:min(280px,84vw); }} main {{ padding:24px 16px 56px; }} .header-inner {{ padding:9px 14px; }} .brand .tag {{ display:none; }} .table-wrap {{ overflow-x:auto; }} table {{ min-width:760px; }} .analysis-head {{ align-items:flex-start; flex-direction:column; }} .analysis-kpis {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .analysis-layout,.visualization-grid {{ grid-template-columns:1fr; }} .visualization-grid .wide {{ grid-column:auto; }} .entry-intro {{ padding:8px 0 20px; }} .entry-intro h1 {{ font-size:36px; }} .entry-topline {{ align-items:flex-start; flex-direction:column; }} .scenario-top {{ align-items:flex-start; flex-direction:column; }} .scenario-stats {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .scenario-stat:nth-child(2) {{ border-right:0; }} .scenario-stat:nth-child(-n+2) {{ border-bottom:1px solid var(--line); }} .scenario-charts {{ grid-template-columns:1fr; }} .scenario-chart + .scenario-chart {{ border-left:0; border-top:1px solid var(--line); }} .scenario-footer {{ align-items:flex-start; flex-direction:column; }} .entry-lower {{ grid-template-columns:1fr; gap:16px; }} }}
     @media print {{ .no-print {{ display:none !important; }} body {{ background:#fff; }} .card, .table-wrap, .transaction-disclosure summary {{ box-shadow:none; }} .transaction-disclosure:not([open]) > form {{ display:block !important; }} }}
 </style>
 </head>
@@ -162,7 +360,9 @@ BASE_HTML = """<!doctype html>
 </header>
 <aside class="app-sidebar" id="app-sidebar">
     <nav class="side-nav" aria-label="Main navigation">
-        <a href="/index.html" {home_active}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></svg><span>Home</span></a>
+        <a href="/" {dashboard_active}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="5" rx="1"/><rect x="13" y="10" width="8" height="11" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/></svg><span>Dashboard</span></a>
+        <a href="/analysis" {home_active}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 19V5m0 14h16M7 15l4-4 3 2 5-6"/></svg><span>Analysis</span></a>
+        <a href="/visualizations" {visualizations_active}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 19V5m0 14h16M7 15l4-4 3 2 5-6"/><circle cx="7" cy="15" r="1"/><circle cx="11" cy="11" r="1"/><circle cx="14" cy="13" r="1"/><circle cx="19" cy="7" r="1"/></svg><span>Visualizations</span></a>
         <a href="/dev.html" {dev_active}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/></svg><span>Dev</span></a>
         <a href="/help.html" {help_active}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9a2.5 2.5 0 1 1 4.2 1.8c-1.1 1-1.8 1.3-1.8 2.7M12 17h.01"/></svg><span>Help</span></a>
     </nav>
@@ -173,7 +373,7 @@ BASE_HTML = """<!doctype html>
     (() => {{
         const loader = document.getElementById('page-loader');
         if (!loader) return;
-                const minimumLoaderMs = 3000;
+                const minimumLoaderMs = 500;
                 const loadStartedAt = performance.now();
                 let hideTimer;
                 const hidePageLoader = () => {{
@@ -203,6 +403,14 @@ BASE_HTML = """<!doctype html>
                     if (document.body.classList.contains('menu-open') && !event.target.closest('#app-sidebar, #menu-toggle')) closeMenu();
                 }});
                 document.addEventListener('keydown', event => {{ if (event.key === 'Escape') closeMenu(); }});
+                document.addEventListener('change', event => {{
+                    const toggle = event.target.closest('[data-series-toggle]');
+                    if (!toggle) return;
+                    const chart = toggle.closest('.chart-panel, .scenario-chart');
+                    if (!chart) return;
+                    const series = chart.querySelectorAll('.chart-series[data-series="' + toggle.dataset.seriesToggle + '"]');
+                    series.forEach(group => {{ group.style.display = toggle.checked ? '' : 'none'; }});
+                }});
         document.addEventListener('click', event => {{
             const link = event.target.closest('a[href]');
             if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -220,51 +428,298 @@ BASE_HTML = """<!doctype html>
 
 def page(title: str, body: str) -> HTMLResponse:
     active = {
-        "Home": "home_active",
+        "Dashboard": "dashboard_active",
+        "Analysis": "home_active",
+        "Visualizations": "visualizations_active",
         "Development": "dev_active",
         "Help": "help_active",
     }.get(title)
     navigation_state = {
+        "dashboard_active": 'aria-current="page"' if active == "dashboard_active" else "",
         "home_active": 'aria-current="page"' if active == "home_active" else "",
+        "visualizations_active": 'aria-current="page"' if active == "visualizations_active" else "",
         "dev_active": 'aria-current="page"' if active == "dev_active" else "",
         "help_active": 'aria-current="page"' if active == "help_active" else "",
     }
     return HTMLResponse(BASE_HTML.format(title=title, body=body, logo=LOGO_URL, **navigation_state))
 
 
+def _latest_completed_job():
+    _cleanup_expired_workdirs()
+    for job_id in reversed(list(_jobs.keys())):
+        job = _jobs.get(job_id)
+        if job and job.get('status') == 'complete':
+            return job_id, job
+    return None, None
+
+
+def _render_line_chart(months, series, chart_label):
+    width, height = 760, 300
+    left, right, top, bottom = 68, 18, 18, 48
+    plot_width = width - left - right
+    plot_height = height - top - bottom
+    all_values = [
+        float(month[field])
+        for month in months
+        for _, field, _ in series
+        if month.get(field) is not None
+    ]
+    maximum = max(all_values, default=0)
+    minimum = min(all_values, default=0)
+    if maximum == minimum:
+        maximum = maximum + 1 if maximum >= 0 else 0
+        minimum = min(0, minimum)
+    span = maximum - minimum or 1
+    x_at = lambda index: left + (plot_width / max(1, len(months) - 1)) * index
+    y_at = lambda value: top + (maximum - float(value)) / span * plot_height
+    parts = [f'<svg class="chart-svg" viewBox="0 0 {width} {height}" role="img" aria-label="{html.escape(chart_label)}">']
+    for tick in range(5):
+        value = maximum - span * tick / 4
+        y = top + plot_height * tick / 4
+        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{width-right}" y2="{y:.1f}" stroke="#e5ece8"/>')
+        parts.append(f'<text x="{left-9}" y="{y+4:.1f}" text-anchor="end" fill="#66766e" font-size="11">{html.escape(_money(Decimal(str(value))))}</text>')
+    for index, month in enumerate(months):
+        x = x_at(index)
+        parts.append(f'<text x="{x:.1f}" y="{height-17}" text-anchor="middle" fill="#66766e" font-size="11">{html.escape(month["month"])}</text>')
+    for label, field, color in series:
+        series_key = 'credits' if field == 'total_credits' or label.lower() in {'credits', 'money in'} else 'debits' if field == 'total_debits' or label.lower() in {'debits', 'money out'} else re.sub(r'[^a-z0-9]+', '-', label.lower()).strip('-')
+        points = [
+            (x_at(index), y_at(month[field]))
+            for index, month in enumerate(months)
+            if month.get(field) is not None
+        ]
+        if not points:
+            continue
+        path_data = ' '.join(('M' if index == 0 else 'L') + f' {x:.1f} {y:.1f}' for index, (x, y) in enumerate(points))
+        parts.append(f'<g class="chart-series" data-series="{html.escape(series_key)}">')
+        parts.append(f'<path d="{path_data}" fill="none" stroke="{color}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>')
+        for x, y in points:
+            parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#fff" stroke="{color}" stroke-width="2.5"/>')
+        parts.append('</g>')
+    parts.append('</svg>')
+    return ''.join(parts)
+
+
+def _render_pie_chart(values, chart_label, center_label='', value_format='money'):
+    colors = ['#176b50', '#df8b3b', '#4d8d96', '#c45d47', '#809c55', '#496a91', '#b69a48']
+    total = sum((Decimal(str(value)) for _, value in values if value is not None), Decimal('0'))
+    cx = cy = 112
+    radius = 82
+    parts = [f'<svg class="chart-svg" viewBox="0 0 224 224" role="img" aria-label="{html.escape(chart_label)}">']
+    if total <= 0:
+        parts.append(f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="none" stroke="#e5ece8" stroke-width="28"/>')
+        parts.append(f'<text x="{cx}" y="{cy+4}" text-anchor="middle" fill="#66766e" font-size="13">No activity</text>')
+    else:
+        angle = -90.0
+        for index, (label, value) in enumerate(values):
+            amount = Decimal(str(value or 0))
+            if amount <= 0:
+                continue
+            portion = float(amount / total)
+            if portion >= 0.999999:
+                parts.append(f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="none" stroke="{colors[index % len(colors)]}" stroke-width="28"/>')
+                continue
+            start_angle = angle
+            end_angle = angle + portion * 360
+            start_x = cx + radius * __import__('math').cos(__import__('math').radians(start_angle))
+            start_y = cy + radius * __import__('math').sin(__import__('math').radians(start_angle))
+            end_x = cx + radius * __import__('math').cos(__import__('math').radians(end_angle))
+            end_y = cy + radius * __import__('math').sin(__import__('math').radians(end_angle))
+            large_arc = 1 if portion > 0.5 else 0
+            parts.append(f'<path d="M {cx} {cy} L {start_x:.2f} {start_y:.2f} A {radius} {radius} 0 {large_arc} 1 {end_x:.2f} {end_y:.2f} Z" fill="{colors[index % len(colors)]}"/>')
+            angle = end_angle
+        parts.append(f'<circle cx="{cx}" cy="{cy}" r="48" fill="#fff"/>')
+        parts.append(f'<text x="{cx}" y="{cy-2}" text-anchor="middle" fill="#12211a" font-size="14" font-weight="700">{html.escape(center_label or _money(total))}</text>')
+        parts.append(f'<text x="{cx}" y="{cy+17}" text-anchor="middle" fill="#66766e" font-size="10">TOTAL</text>')
+    parts.append('</svg>')
+    legend = '<div class="chart-legend">' + ''.join(
+        f'<span><i class="legend-swatch" style="background:{colors[index % len(colors)]}"></i>{html.escape(label)} <b>{format(value, ",.0f") if value_format == "count" else _money(value)}</b> <span class="subtle">{(Decimal(str(value or 0)) * 100 / total if total else Decimal("0")):.1f}%</span></span>'
+        for index, (label, value) in enumerate(values)
+    ) + '</div>'
+    return ''.join(parts) + legend
+
+
+def _line_series_controls(credits_label='Credits', debits_label='Debits'):
+    return (
+        '<div class="chart-controls" role="group" aria-label="Toggle cash-flow lines">'
+        f'<label><input type="checkbox" data-series-toggle="credits" checked><i class="legend-swatch" style="background:#176b50"></i>{html.escape(credits_label)}</label>'
+        f'<label><input type="checkbox" data-series-toggle="debits" checked><i class="legend-swatch" style="background:#df8b3b"></i>{html.escape(debits_label)}</label>'
+        '</div>'
+    )
+
+
+def _monthly_table(months, limit=None):
+    shown = months[-limit:] if limit else months
+    rows = ''.join(
+        '<tr>'
+        f'<td>{html.escape(month["month"])}</td>'
+        f'<td class="num">{_money(month["total_credits"])}</td>'
+        f'<td class="num">{_money(month["total_debits"])}</td>'
+        f'<td class="num">{_money(month.get("closing_balance"))}</td>'
+        '</tr>'
+        for month in shown
+    )
+    return (
+        '<div class="table-wrap"><table><thead><tr><th>Month</th><th class="num">Credits</th>'
+        '<th class="num">Debits</th><th class="num">Closing balance</th></tr></thead>'
+        f'<tbody>{rows}</tbody></table></div>'
+    )
+
+
+@app.get("/analysis", response_class=HTMLResponse)
+@app.get("/analysis.html", response_class=HTMLResponse)
+def analysis_page():
+    job_id, job = _latest_completed_job()
+    if not job:
+        return page("Analysis", """
+          <div class="analysis-head"><div><h1>Analysis</h1><p class="lead">Your statement performance, in one clear view.</p></div></div>
+          <section class="empty-analysis"><h2>Your dashboard is ready</h2><p class="lead">Upload a statement to see monthly cash flow, balance trends, and transaction mix plotted automatically.</p><div class="btn-row"><a class="btn" href="/upload">Upload a statement</a><a class="btn secondary" href="/visualizations">Open visualizations</a></div></section>
+        """)
+
+    transactions = job['transactions']
+    months = job['months']
+    total_credits = sum((txn['credit'] or Decimal('0') for txn in transactions), Decimal('0'))
+    total_debits = sum((txn['debit'] or Decimal('0') for txn in transactions), Decimal('0'))
+    net = total_credits - total_debits
+    affected_rows = {str(issue.get('source_row')) for issue in job['issues'] if issue.get('severity') in {'blocking', 'warning'}}
+    clean_count = max(0, len(transactions) - len(affected_rows))
+    warning_count = sum(issue.get('severity') == 'warning' for issue in job['issues'])
+    blocking_count = sum(issue.get('severity') == 'blocking' for issue in job['issues'])
+    month_cells = _monthly_table(months, limit=6)
+    line = _render_line_chart(months, [('Credits', 'total_credits', '#176b50'), ('Debits', 'total_debits', '#df8b3b')], 'Monthly credits and debits')
+    flow_pie = _render_pie_chart([('Credits', total_credits), ('Debits', total_debits)], 'Credit and debit composition')
+    quality_pie = _render_pie_chart([('Clean rows', Decimal(clean_count)), ('Warnings', Decimal(warning_count)), ('Blocking', Decimal(blocking_count))], 'Transaction validation outcomes', f'{len(transactions):,}', value_format='count')
+    return page("Analysis", f"""
+      <div class="analysis-head">
+        <div><h1>Analysis</h1><p class="lead">Cash flow and statement health, plotted from your latest upload.</p></div>
+        <div><div class="analysis-meta">LATEST STATEMENT · {len(months)} MONTHS</div><div class="btn-row"><a class="btn" href="/visualizations/{job_id}">Explore charts</a><a class="btn secondary" href="/upload">New statement</a></div></div>
+      </div>
+      <section class="kpis analysis-kpis" aria-label="Statement overview">
+        <div class="kpi"><div class="k-label">Transactions</div><div class="k-value">{len(transactions):,}</div><div class="k-sub">{len(months)} statement months</div></div>
+        <div class="kpi"><div class="k-label">Total credits</div><div class="k-value">{_money(total_credits)}</div><div class="k-sub">Deposits and incoming transfers</div></div>
+        <div class="kpi"><div class="k-label">Total debits</div><div class="k-value">{_money(total_debits)}</div><div class="k-sub">Payments and withdrawals</div></div>
+        <div class="kpi"><div class="k-label">Net movement</div><div class="k-value">{_money(net)}</div><div class="k-sub">Credits less debits</div></div>
+      </section>
+      <section class="analysis-layout" aria-label="Cash flow and validation charts">
+        <article class="chart-panel"><h2>Monthly cash flow</h2><p class="chart-caption">Credits and debits by statement month</p>{_line_series_controls()}{line}<div class="chart-legend"><span><i class="legend-swatch" style="background:#176b50"></i>Credits</span><span><i class="legend-swatch" style="background:#df8b3b"></i>Debits</span></div></article>
+        <div class="analysis-side">
+          <article class="chart-panel"><h2>Money movement</h2><p class="chart-caption">Share of total credits and debits</p>{flow_pie}</article>
+          <article class="chart-panel"><h2>Statement quality</h2><p class="chart-caption">Rows by validation status</p>{quality_pie}</article>
+        </div>
+      </section>
+      <section class="analysis-table"><div class="analysis-head"><div><h2>Monthly summary</h2><p class="chart-caption">Recent totals and ending balances</p></div><a href="/results/{job_id}">Open full statement →</a></div>{month_cells}</section>
+    """)
+
+
 @app.get("/", response_class=HTMLResponse)
 @app.get("/index.html", response_class=HTMLResponse)
 def landing():
-    return page("Home", """
-      <section class="hero">
-        <div>
-          <h1>Bank statements in.<br>Audited Excel out.</h1>
-          <p class="lead">Ledgerly extracts every statement line, rebuilds a clean Excel workbook, lets you correct mistakes, then summarises all monthly totals for review and printing.</p>
-          <div class="btn-row no-print">
-            <a class="btn" href="/upload">Upload a statement</a>
-            <a class="btn secondary" href="#how">How it works</a>
-          </div>
-        </div>
-        <div class="card" style="margin-top:18px;">
-          <h3>Example monthly report</h3>
-          <div class="kpis">
-            <div class="kpi"><div class="k-label">Credits</div><div class="k-value">+128,400</div><div class="k-sub">highest month</div></div>
-            <div class="kpi"><div class="k-label">Debits</div><div class="k-value">-92,116</div><div class="k-sub">lowest month</div></div>
-            <div class="kpi"><div class="k-label">Avg. range</div><div class="k-value">115,258</div><div class="k-sub">per month</div></div>
-          </div>
-        </div>
+        simulated_months = [
+                {'month': '2026-01', 'total_credits': Decimal('48200'), 'total_debits': Decimal('41900'), 'closing_balance': Decimal('56300')},
+                {'month': '2026-02', 'total_credits': Decimal('61400'), 'total_debits': Decimal('49300'), 'closing_balance': Decimal('68400')},
+                {'month': '2026-03', 'total_credits': Decimal('52100'), 'total_debits': Decimal('46800'), 'closing_balance': Decimal('73700')},
+                {'month': '2026-04', 'total_credits': Decimal('73800'), 'total_debits': Decimal('58100'), 'closing_balance': Decimal('89400')},
+                {'month': '2026-05', 'total_credits': Decimal('67200'), 'total_debits': Decimal('54400'), 'closing_balance': Decimal('102200')},
+                {'month': '2026-06', 'total_credits': Decimal('82600'), 'total_debits': Decimal('60700'), 'closing_balance': Decimal('124100')},
+        ]
+        total_credits = sum((month['total_credits'] for month in simulated_months), Decimal('0'))
+        total_debits = sum((month['total_debits'] for month in simulated_months), Decimal('0'))
+        net_movement = total_credits - total_debits
+        cash_flow_chart = _render_line_chart(
+                simulated_months,
+                [('Credits', 'total_credits', '#176b50'), ('Debits', 'total_debits', '#df8b3b')],
+                'Simulated monthly credits and debits',
+        )
+        balance_chart = _render_line_chart(
+                simulated_months,
+                [('Closing balance', 'closing_balance', '#496a91')],
+                'Simulated monthly closing balance',
+        )
+        movement_chart = _render_pie_chart(
+                [('Credits', total_credits), ('Debits', total_debits)],
+                'Simulated credit and debit composition',
+        )
+        scenario_table = _monthly_table(simulated_months)
+        return page("Dashboard", f"""
+            <div class="entry-shell">
+                <div class="entry-topline">
+                    <span class="live-mark"><i></i> Ledgerly statement intelligence</span>
+                    <span>PDF and spreadsheet statements · private processing · editable results</span>
+                </div>
+                <section class="entry-intro">
+                    <h1>Make every statement<br>tell a clearer story.</h1>
+                    <p class="lead">Turn bank statements into reviewed transactions, monthly cash-flow visuals, and a clean Excel report. Start with a file or explore the simulated dashboard below.</p>
+                    <div class="entry-actions">
+                        <a class="btn" href="/upload">Upload a statement</a>
+                        <a class="btn secondary" href="/analysis">Open analysis</a>
+                        <span class="entry-note">No account setup required · PDF / XLSX / CSV</span>
+                    </div>
+                </section>
+
+                <section class="scenario-board" aria-label="Illustrative financial dashboard simulation">
+                    <div class="scenario-top">
+                        <div class="scenario-title"><span>Cash-flow overview</span><span class="scenario-tag">Illustrative simulation</span></div>
+                        <span class="scenario-period">JAN — JUN 2026 · SAMPLE SCENARIO</span>
+                    </div>
+                    <div class="scenario-stats">
+                        <div class="scenario-stat"><span>Money in</span><strong>{_money(total_credits)}</strong><small>Simulated six-month total</small></div>
+                        <div class="scenario-stat"><span>Money out</span><strong>{_money(total_debits)}</strong><small>Simulated six-month total</small></div>
+                        <div class="scenario-stat"><span>Net movement</span><strong>{_money(net_movement)}</strong><small>Credits less debits</small></div>
+                        <div class="scenario-stat"><span>Transactions</span><strong>1,284</strong><small>Illustrative sample volume</small></div>
+                    </div>
+                    <div class="scenario-charts">
+                        <article class="scenario-chart"><h2>Monthly cash flow</h2><p>Incoming and outgoing amounts, side by side</p>{_line_series_controls('Money in', 'Money out')}{cash_flow_chart}<div class="chart-legend"><span><i class="legend-swatch" style="background:#176b50"></i>Money in</span><span><i class="legend-swatch" style="background:#df8b3b"></i>Money out</span></div></article>
+                        <article class="scenario-chart"><h2>Movement mix</h2><p>Simulated statement activity</p>{movement_chart}</article>
+                        <article class="scenario-chart"><h2>Balance trajectory</h2><p>Illustrative month-end balances</p>{balance_chart}</article>
+                        <article class="scenario-chart"><h2>What this view surfaces</h2><div class="flow-step"><b>01</b><span>Monthly inflow is ahead of outflow</span></div><div class="flow-step"><b>02</b><span>Closing balances trend upward</span></div><div class="flow-step"><b>03</b><span>Every figure can be traced to rows</span></div></article>
+                    </div>
+                    <div class="scenario-footer"><span>Sample values are simulated for preview; your uploaded statement replaces them with extracted data.</span><a href="/visualizations">Explore visualizations →</a></div>
+                </section>
+
+                <section class="entry-lower" aria-label="Ledgerly workflow">
+                    <div><h2>From statement to signal</h2><p>Descriptions, dates, credits, debits, and balances become an editable transaction ledger.</p></div>
+                    <div><h2>Review with context</h2><p>Balance checks and monthly patterns make unusual rows easier to spot and correct.</p><a href="/analysis">See analysis tools →</a></div>
+                    <div><h2>Take the report with you</h2><p>Export reviewed transactions, monthly totals, closing balances, and validation notes.</p><a href="/upload">Start with a statement →</a></div>
+                </section>
+            </div>
+        """)
+
+
+@app.get("/visualizations", response_class=HTMLResponse)
+def visualizations_page():
+    job_id, job = _latest_completed_job()
+    if not job:
+        return page("Visualizations", '<h1>Visualizations</h1><p class="lead">Charts are plotted automatically after your first statement is processed.</p><section class="empty-analysis"><h2>No statement data yet</h2><p class="lead">Upload a bank statement to generate monthly cash-flow and balance charts.</p><a class="btn" href="/upload">Upload a statement</a></section>')
+    return _job_visualizations(job_id, job)
+
+
+@app.get("/visualizations/{job_id}", response_class=HTMLResponse)
+def job_visualizations_page(job_id: str):
+    _cleanup_expired_workdirs()
+    job = _jobs.get(job_id)
+    if not job or job.get('status') != 'complete':
+        return page("Visualizations", '<h1>Charts not available</h1><p class="lead">This statement may have expired or is still processing.</p><a class="btn" href="/">Back to analysis</a>')
+    return _job_visualizations(job_id, job)
+
+
+def _job_visualizations(job_id, job):
+    transactions = job['transactions']
+    months = job['months']
+    total_credits = sum((txn['credit'] or Decimal('0') for txn in transactions), Decimal('0'))
+    total_debits = sum((txn['debit'] or Decimal('0') for txn in transactions), Decimal('0'))
+    closing_line = _render_line_chart(months, [('Closing balance', 'closing_balance', '#496a91')], 'Monthly closing balances')
+    flow_line = _render_line_chart(months, [('Credits', 'total_credits', '#176b50'), ('Debits', 'total_debits', '#df8b3b')], 'Monthly credits and debits')
+    flow_pie = _render_pie_chart([('Credits', total_credits), ('Debits', total_debits)], 'Credit and debit composition')
+    month_pie = _render_pie_chart([(month['month'], month['total_credits'] + month['total_debits']) for month in months], 'Transaction value by month')
+    return page("Visualizations", f"""
+      <div class="analysis-head"><div><h1>Visualizations</h1><p class="lead">Automatic analysis for {len(transactions):,} transactions across {len(months)} months.</p></div><div class="analysis-meta">STATEMENT {html.escape(job_id[:8].upper())}<div class="btn-row"><a class="btn secondary" href="/results/{job_id}">Review statement</a><a class="btn" href="/upload">New statement</a></div></div></div>
+      <section class="visualization-grid" aria-label="Statement charts">
+        <article class="chart-panel"><h2>Cash flow by month</h2><p class="chart-caption">Credits compared with debits</p>{_line_series_controls()}{flow_line}<div class="chart-legend"><span><i class="legend-swatch" style="background:#176b50"></i>Credits</span><span><i class="legend-swatch" style="background:#df8b3b"></i>Debits</span></div></article>
+        <article class="chart-panel"><h2>Credit / debit mix</h2><p class="chart-caption">Total movement in the statement</p>{flow_pie}</article>
+        <article class="chart-panel"><h2>Closing balance trend</h2><p class="chart-caption">Latest available balance in each month</p>{closing_line}</article>
+        <article class="chart-panel"><h2>Monthly activity share</h2><p class="chart-caption">Credits plus debits by month</p>{month_pie}</article>
+        <article class="chart-panel wide"><h2>Monthly figures</h2><p class="chart-caption">Credits, debits, and closing balance</p>{_monthly_table(months)}</article>
       </section>
-      <section id="how">
-        <h2>How it works</h2>
-        <div class="kpis">
-          <div class="kpi"><div class="k-label">1 · Upload</div><div class="k-value">PDF / XLSX</div><div class="k-sub">PDF statements and Excel exports are accepted.</div></div>
-          <div class="kpi"><div class="k-label">2 · Extract</div><div class="k-value">Rows</div><div class="k-sub">Dates, descriptions, credits, debits, balances.</div></div>
-          <div class="kpi"><div class="k-label">3 · Review</div><div class="k-value">Edit</div><div class="k-sub">Fix any extracted value before export.</div></div>
-          <div class="kpi"><div class="k-label">4 · Report</div><div class="k-value">XLSX</div><div class="k-sub">Monthly totals, extremes, and printable tables.</div></div>
-        </div>
-      </section>
-      <hr style="height:1px;border:0;background:var(--line);margin:32px 0;">
-      <div class="notice">Ledgerly keeps the file only for processing in a temporary folder and deletes it after the report is created.</div>
     """)
 
 
@@ -314,6 +769,8 @@ def upload_page():
           <button id="submit-btn" type="submit" class="btn" disabled>Upload &amp; process</button>
           <span class="muted" style="align-self:center">Up to 20 MB</span>
         </div>
+                <div id="upload-status" class="muted" role="status" aria-live="polite"></div>
+                <progress id="upload-progress" class="stage-meter" max="100" value="0" hidden></progress>
         <div id="error" class="err" role="alert"></div>
       </form>
       <script>
@@ -322,6 +779,8 @@ def upload_page():
         const btn = document.getElementById('submit-btn');
         const err = document.getElementById('error');
         const fname = document.getElementById('filename');
+        const uploadStatus = document.getElementById('upload-status');
+        const uploadProgress = document.getElementById('upload-progress');
         const openPicker = (event) => {
           if (event) event.preventDefault();
           input.click();
@@ -347,19 +806,40 @@ def upload_page():
         document.getElementById('upload-form').addEventListener('submit', async (e) => {
           e.preventDefault();
           const f = input.files[0]; if (!f) { err.textContent = 'Please choose a file first.'; return; }
-          btn.disabled = true; btn.textContent = 'Uploading…';
-                    window.showPageLoader();
+                    btn.disabled = true; btn.textContent = 'Uploading…';
+                    uploadProgress.hidden = false;
+                    uploadProgress.value = 0;
+                    uploadStatus.textContent = 'Uploading file…';
           const fd = new FormData(); fd.append('file', f);
-          try {
-            const res = await fetch('/api/jobs', { method: 'POST', body: fd });
-            const j = await res.json().catch(() => ({ detail: 'Upload failed.' }));
-            if (!res.ok) throw new Error(j.detail || 'Upload failed.');
-            window.location.href = j.processing_url;
-          } catch (ex) {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('POST', '/api/jobs');
+                    xhr.upload.addEventListener('progress', event => {
+                        if (!event.lengthComputable) return;
+                        const percent = Math.round(event.loaded * 100 / event.total);
+                        uploadProgress.value = percent;
+                        uploadStatus.textContent = 'Uploading file… ' + percent + '%';
+                    });
+                    xhr.addEventListener('load', () => {
+                        let j = {};
+                        try { j = JSON.parse(xhr.responseText); } catch { j = { detail: 'Upload failed.' }; }
+                        if (xhr.status < 200 || xhr.status >= 300) {
+                            window.hidePageLoader();
+                            err.textContent = j.detail || 'Upload failed.';
+                            uploadStatus.textContent = 'Upload failed.';
+                            btn.disabled = false; btn.textContent = 'Upload & process';
+                            return;
+                        }
+                        uploadProgress.value = 100;
+                        uploadStatus.textContent = 'Upload complete. Starting extraction…';
+                        window.location.href = j.processing_url;
+                    });
+                    xhr.addEventListener('error', () => {
                         window.hidePageLoader();
-            err.textContent = ex.message;
-            btn.disabled = false; btn.textContent = 'Upload & process';
-          }
+                        err.textContent = 'Network error while uploading the file.';
+                        uploadStatus.textContent = 'Upload failed.';
+                        btn.disabled = false; btn.textContent = 'Upload & process';
+                    });
+                    xhr.send(fd);
         });
       </script>
     """)
@@ -377,23 +857,55 @@ def processing_page(job_id: str):
                 </div>
                 <h1>Processing your statement</h1>
                 <p class="lead" id="status">Reading transactions and preparing monthly results…</p>
-                <div class="muted">Ledgerly is extracting dates, credits, debits, and balances.</div>
-                <div class="processing-progress" aria-hidden="true"></div>
+                                <ol class="stage-list" id="stage-list" aria-label="Processing stages">
+                                    <li data-stage="uploading">Uploading</li>
+                                    <li data-stage="uploaded">Uploaded</li>
+                                    <li data-stage="extracting">Extracting</li>
+                                    <li data-stage="validating">Validating</li>
+                                    <li data-stage="building_report">Building report</li>
+                                    <li data-stage="complete">Done</li>
+                                </ol>
+                                <progress id="stage-progress" class="stage-meter" max="100" value="0"></progress>
             </section>
       <script>
         const id = '{job_id}';
         const status = document.getElementById('status');
+                const stageProgress = document.getElementById('stage-progress');
+                const stageItems = [...document.querySelectorAll('#stage-list [data-stage]')];
+                const stageOrder = ['uploading', 'uploaded', 'extracting', 'validating', 'building_report', 'complete'];
+                let redirecting = false;
+                function renderStage(job) {{
+                    const stage = job.status === 'failed'
+                        ? (job.failed_stage || 'failed')
+                        : (job.stage || (job.status === 'processing' ? 'extracting' : job.status));
+                    const currentIndex = stageOrder.indexOf(stage);
+                    for (const item of stageItems) {{
+                        const itemIndex = stageOrder.indexOf(item.dataset.stage);
+                        item.classList.toggle('is-done', currentIndex > itemIndex || stage === 'complete');
+                        item.classList.toggle('is-current', currentIndex === itemIndex && stage !== 'complete');
+                        item.classList.toggle('is-failed', job.status === 'failed' && item.dataset.stage === job.failed_stage);
+                    }}
+                    stageProgress.value = job.progress || 0;
+                    status.textContent = job.status === 'failed'
+                        ? 'Failed during ' + (job.failed_stage || 'processing') + ': ' + (job.error || 'Unknown error.')
+                        : (job.message || 'Processing…');
+                }}
         async function poll() {{
-          const res = await fetch('/api/jobs/' + id);
+                    let res;
+                    try {{ res = await fetch('/api/jobs/' + id); }}
+                    catch {{ status.textContent = 'Unable to reach the server while checking progress.'; window.hidePageLoader(); setTimeout(poll, 3000); return; }}
           if (res.status === 404) {{ status.textContent = 'This job has expired. Please upload again.'; window.hidePageLoader(); return; }}
           const j = await res.json();
-          if (j.status === 'complete' && j.results_url) {{ window.showPageLoader(); window.location.href = j.results_url; return; }}
-                    if (j.status === 'failed') {{
-                        status.textContent = 'Processing failed: ' + (j.error || 'Unknown processing error.');
-                        window.hidePageLoader();
+                    renderStage(j);
+                    if (j.status === 'complete' && j.results_url) {{
+                        if (!redirecting) {{
+                            redirecting = true;
+                            window.showPageLoader();
+                            setTimeout(() => window.location.href = j.results_url, 800);
+                        }}
                         return;
                     }}
-          status.textContent = 'Extracting and validating…';
+                    if (j.status === 'failed') {{ window.hidePageLoader(); return; }}
           setTimeout(poll, 1500);
         }}
         poll();
@@ -434,6 +946,7 @@ def results_page(job_id: str):
               <td class="num">{lowest_debit}</td>
               <td class="num">{avg_credit}</td>
               <td class="num">{avg_debit}</td>
+              <td class="num">{closing_balance}</td>
             </tr>
             """.format(
                 month=html.escape(m["month"]),
@@ -445,6 +958,7 @@ def results_page(job_id: str):
                 lowest_debit=_money(m.get("lowest_debit")),
                 avg_credit=_money(m.get("average_highest_and_lowest_credit")),
                 avg_debit=_money(m.get("average_highest_and_lowest_debit")),
+                closing_balance=_money(m.get("closing_balance")),
             )
         )
 
@@ -462,6 +976,7 @@ def results_page(job_id: str):
               <th class="num">Lowest DR</th>
               <th class="num">Avg CR range</th>
               <th class="num">Avg DR range</th>
+              <th class="num">Closing Balance</th>
             </tr>
           </thead>
           <tbody>{''.join(summary_rows)}</tbody>
@@ -475,7 +990,12 @@ def results_page(job_id: str):
             f"""
             <tr>
               <td><input name="txn_date_{idx}" value="{html.escape(t.get('txn_date',''))}" /></td>
+                            <td><input name="value_date_{idx}" value="{html.escape(t.get('value_date') or '')}" /></td>
               <td><input name="description_{idx}" value="{html.escape(t.get('description',''))}" /></td>
+                            <td><input name="reference_{idx}" value="{html.escape(t.get('reference',''))}" /></td>
+                            <td><input name="currency_{idx}" value="{html.escape(t.get('currency',''))}" /></td>
+                            <td><input name="transaction_type_{idx}" value="{html.escape(t.get('transaction_type',''))}" /></td>
+                            <td><input name="branch_{idx}" value="{html.escape(t.get('branch',''))}" /></td>
               <td class="num"><input type="number" step="0.01" name="credit_{idx}" value="{_input_number(t.get('credit')) if t.get('credit') is not None else '0.00'}" data-empty="{str(t.get('credit') is None).lower()}" oninput="this.dataset.empty='false'" /></td>
               <td class="num"><input type="number" step="0.01" name="debit_{idx}" value="{_input_number(t.get('debit')) if t.get('debit') is not None else '0.00'}" data-empty="{str(t.get('debit') is None).lower()}" oninput="this.dataset.empty='false'" /></td>
               <td class="num"><input type="number" step="0.01" name="balance_{idx}" value="{_input_number(t.get('balance'))}" /></td>
@@ -509,6 +1029,7 @@ def results_page(job_id: str):
       <p class="lead">Review the extracted rows, fix any errors, and download the Excel workbook or print the monthly summary.</p>
       <div class="btn-row no-print">
         <button class="btn" type="button" onclick="window.print()">Print tables</button>
+                <a class="btn secondary" href="/visualizations/{job_id}">View visualizations</a>
         <a class="btn secondary" href="/download/{job_id}">Download Excel report</a>
       </div>
       {kpis}
@@ -523,7 +1044,12 @@ def results_page(job_id: str):
             <thead>
               <tr>
                 <th>Date</th>
+                                <th>Value Date</th>
                 <th>Description</th>
+                                <th>Reference</th>
+                                <th>Currency</th>
+                                <th>Type / Channel</th>
+                                <th>Branch</th>
                 <th class="num">Credit</th>
                 <th class="num">Debit</th>
                 <th class="num">Balance</th>
@@ -553,12 +1079,16 @@ def results_page(job_id: str):
           const form = e.currentTarget;
           const jobId = form.dataset.jobId;
           const rows = [];
-          const fields = [...form.querySelectorAll('input')];
-          const count = fields.length / 5;
+                    const count = form.querySelectorAll('tbody tr').length;
           for (let i = 0; i < count; i++) {{
             rows.push({{
               txn_date: form.querySelector('[name="txn_date_' + i + '"]').value,
+                            value_date: form.querySelector('[name="value_date_' + i + '"]').value || null,
               description: form.querySelector('[name="description_' + i + '"]').value,
+                            reference: form.querySelector('[name="reference_' + i + '"]').value,
+                            currency: form.querySelector('[name="currency_' + i + '"]').value,
+                            transaction_type: form.querySelector('[name="transaction_type_' + i + '"]').value,
+                            branch: form.querySelector('[name="branch_' + i + '"]').value,
               credit: form.querySelector('[name="credit_' + i + '"]').dataset.empty === 'true' ? null : form.querySelector('[name="credit_' + i + '"]').value || null,
               debit: form.querySelector('[name="debit_' + i + '"]').dataset.empty === 'true' ? null : form.querySelector('[name="debit_' + i + '"]').value || null,
               balance: form.querySelector('[name="balance_' + i + '"]').value || null,
@@ -599,7 +1129,7 @@ def download(job_id: str):
 
 
 @app.post("/api/jobs")
-async def create_job(file: UploadFile):
+async def create_job(file: UploadFile, background_tasks: BackgroundTasks):
     _cleanup_expired_workdirs()
     if not file.filename:
         raise HTTPException(400, "Missing file.")
@@ -612,11 +1142,15 @@ async def create_job(file: UploadFile):
     job_id = uuid.uuid4().hex
     workdir = tempfile.mkdtemp(prefix=f'ledgerly_{job_id}_')
     _workdirs[job_id] = workdir
-    _jobs[job_id] = {'status': 'processing', 'transactions': [], 'issues': [], 'months': []}
+    _jobs[job_id] = {
+        'status': 'processing', 'stage': 'uploaded', 'progress': 0,
+        'message': 'Upload complete. Waiting to extract the statement.',
+        'transactions': [], 'issues': [], 'months': [],
+    }
     src_path = os.path.join(workdir, f'input{file_ext}')
     with open(src_path, 'wb') as fh:
         fh.write(contents)
-    await run_in_threadpool(_process, job_id, src_path, workdir)
+    background_tasks.add_task(_process, job_id, src_path, workdir)
     return {'job_id': job_id, 'processing_url': f'/processing/{job_id}'}
 
 
@@ -628,6 +1162,10 @@ def job_status(job_id: str):
         raise HTTPException(404, 'Job expired')
     return {
         'status': job['status'],
+        'stage': job.get('stage', job['status']),
+        'progress': job.get('progress', 0),
+        'message': job.get('message', ''),
+        'failed_stage': job.get('failed_stage'),
         'issue_count': len(job['issues']),
         'results_url': f'/results/{job_id}' if job['status'] == 'complete' else None,
         'error': job.get('error'),
@@ -644,7 +1182,12 @@ async def review_job(job_id: str, payload: dict):
     for item in payload.get('transactions') or []:
         cleaned.append({
             'txn_date': _normalize_txn_date(item.get('txn_date', '')),
+            'value_date': _normalize_txn_date(item.get('value_date', '')) if item.get('value_date') else None,
             'description': str(item.get('description', '')).strip(),
+            'reference': str(item.get('reference', '')).strip(),
+            'currency': str(item.get('currency', '')).strip(),
+            'transaction_type': str(item.get('transaction_type', '')).strip(),
+            'branch': str(item.get('branch', '')).strip(),
             'credit': _to_decimal(item.get('credit')),
             'debit': _to_decimal(item.get('debit')),
             'balance': _to_decimal(item.get('balance')),
@@ -675,6 +1218,10 @@ def _normalize_txn_date(value):
         return f'20{y}-{m.zfill(2)}-{d.zfill(2)}'
     if re.match(r'^\d{1,2}/[A-Za-z]{3}/\d{4}$', value):
         return datetime.strptime(value.title(), '%d/%b/%Y').strftime('%Y-%m-%d')
+    if re.match(r'^\d{1,2}-[A-Za-z]{3}-\d{4}$', value):
+        return datetime.strptime(value.title(), '%d-%b-%Y').strftime('%Y-%m-%d')
+    if re.match(r'^\d{1,2}-[A-Za-z]{3}-\d{2}$', value):
+        return datetime.strptime(value.title(), '%d-%b-%y').strftime('%Y-%m-%d')
     return value
 
 
@@ -739,7 +1286,7 @@ def _parse_statement_row(parts):
     date_idx = None
     date_text = None
     for idx, value in enumerate(row):
-        if re.match(r'^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$', value):
+        if re.match(r'^\d{1,2}[/-](?:\d{1,2}|[A-Za-z]{3})[/-]\d{2,4}$', value):
             date_idx = idx
             date_text = value
             break
@@ -749,7 +1296,7 @@ def _parse_statement_row(parts):
     credit = debit = balance = None
     num_positions = []
     for idx, value in enumerate(row):
-        if re.match(r'^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$', value):
+        if re.match(r'^\d{1,2}[/-](?:\d{1,2}|[A-Za-z]{3})[/-]\d{2,4}$', value):
             continue
         if idx == date_idx:
             continue
@@ -800,42 +1347,183 @@ def _parse_statement_row(parts):
     }
 
 
-def _extract_pdf_rows(pdf_path: str, job_id: str) -> list:
+def _extract_wrapped_pdf_page(words, headers, page_number):
+    transaction_date_x = headers.get('transaction_date')
+    value_date_x = headers.get('value_date')
+    if transaction_date_x is None or value_date_x is None:
+        return []
+    date_split = (transaction_date_x + value_date_x) / 2
+    date_fragment = re.compile(r'^\d{1,2}-[A-Za-z]{3}-$')
+    date_full = re.compile(r'^\d{1,2}-[A-Za-z]{3}-\d{2,4}$')
+    numeric_date = re.compile(r'^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$')
+    starts = [
+        word for word in words
+        if word['x0'] < date_split and (
+            date_fragment.fullmatch(word['text'])
+            or date_full.fullmatch(word['text'])
+            or numeric_date.fullmatch(word['text'])
+        )
+    ]
+    if not starts:
+        return []
+    starts.sort(key=lambda word: word['top'])
+    ordered_words = sorted(words, key=lambda word: (word['top'], word['x0']))
+    amount_columns = {
+        name: headers[name]
+        for name in ('credit', 'debit', 'balance')
+        if name in headers
+    }
+    if len(amount_columns) != 3:
+        return []
+    results = []
+    top_positions = [word['top'] for word in ordered_words]
+
+    def date_at(x, top, bottom):
+        start_index = bisect_left(top_positions, max(0, top - 2))
+        end_index = bisect_left(top_positions, bottom - 2)
+        candidates = [
+            word for word in ordered_words[start_index:end_index]
+            if abs((word['x0'] + word['x1']) / 2 - x) < 18
+        ]
+        fragments = [word for word in candidates if date_fragment.fullmatch(word['text'])]
+        if fragments:
+            fragment = min(fragments, key=lambda word: word['top'])
+            year_words = [
+                word for word in candidates
+                if re.fullmatch(r'20\d{2}', word['text'])
+                and fragment['top'] < word['top'] <= fragment['top'] + 24
+            ]
+            if year_words:
+                return _normalize_txn_date(fragment['text'] + min(year_words, key=lambda word: word['top'])['text'])
+        full_dates = [
+            word for word in candidates
+            if date_full.fullmatch(word['text']) or numeric_date.fullmatch(word['text'])
+        ]
+        if full_dates:
+            return _normalize_txn_date(min(full_dates, key=lambda word: word['top'])['text'])
+        return None
+
+    for index, start in enumerate(starts):
+        top = start['top']
+        bottom = starts[index + 1]['top'] if index + 1 < len(starts) else float('inf')
+        txn_date = date_at(transaction_date_x, top, bottom)
+        if not txn_date and (date_full.fullmatch(start['text']) or numeric_date.fullmatch(start['text'])):
+            txn_date = _normalize_txn_date(start['text'])
+        if not txn_date:
+            continue
+        value_date = date_at(value_date_x, top, bottom)
+        group_start = bisect_left(top_positions, max(0, top - 2))
+        group_end = bisect_left(top_positions, bottom - 2)
+        group = ordered_words[group_start:group_end]
+        values = {name: [] for name in amount_columns}
+        description_parts = []
+        reference_parts = []
+        for word in group:
+            center = (word['x0'] + word['x1']) / 2
+            if abs(center - transaction_date_x) < 22 or abs(center - value_date_x) < 18:
+                continue
+            if 'reference' in headers and abs(center - headers['reference']) < 35:
+                reference_parts.append(word['text'])
+                continue
+            amount = _clean_numeric_token(word['text'])
+            numeric_fragment = re.fullmatch(r'[-+]?[\d,]+\.\d*', word['text'])
+            if (amount is not None or numeric_fragment) and center >= min(amount_columns.values()) - 25:
+                field = min(amount_columns, key=lambda name: abs(center - amount_columns[name]))
+                if abs(center - amount_columns[field]) <= 45:
+                    values[field].append((word['top'], word['x0'], word['text']))
+            elif center < min(amount_columns.values()) - 25:
+                description_parts.append(word['text'])
+
+        parsed_values = {name: None for name in amount_columns}
+        for name, tokens in values.items():
+            if not tokens:
+                continue
+            tokens.sort()
+            raw = tokens[0][2]
+            if (
+                len(tokens) > 1
+                and re.fullmatch(r'[\d,]+\.\d?', raw)
+                and re.fullmatch(r'\d{1,2}', tokens[1][2])
+                and tokens[1][0] - tokens[0][0] <= 24
+            ):
+                raw += tokens[1][2]
+            parsed_values[name] = _clean_numeric_token(raw)
+            if name == 'debit' and parsed_values[name] is not None:
+                parsed_values[name] = abs(parsed_values[name])
+            if name in {'credit', 'debit'} and parsed_values[name] == 0:
+                parsed_values[name] = None
+
+        results.append({
+            'txn_date': txn_date,
+            'value_date': value_date,
+            'description': ' '.join(description_parts).strip(),
+            'reference': ' '.join(reference_parts).strip(),
+            'currency': '',
+            'transaction_type': '',
+            'branch': '',
+            'credit': parsed_values['credit'],
+            'debit': parsed_values['debit'],
+            'balance': parsed_values['balance'],
+            'source_row': f'p{page_number}',
+        })
+    return results
+
+
+def _correct_directions_from_balances(txns):
+    dated = [txn for txn in txns if len(str(txn.get('txn_date', '')).strip()) >= 10]
+    descending = len(dated) > 1 and dated[0]['txn_date'] > dated[-1]['txn_date']
+    for index, txn in enumerate(txns):
+        if txn.get('balance') is None:
+            continue
+        neighbor_index = index + 1 if descending else index - 1
+        if neighbor_index < 0 or neighbor_index >= len(txns):
+            continue
+        neighbor = txns[neighbor_index]
+        if neighbor.get('balance') is None:
+            continue
+        delta = txn['balance'] - neighbor['balance'] if descending else txn['balance'] - neighbor['balance']
+        credit = txn.get('credit')
+        debit = txn.get('debit')
+        amount = credit if credit is not None else debit
+        if amount is None or credit is not None and debit is not None or abs(delta) != abs(amount):
+            continue
+        txn['credit'] = abs(amount) if delta > 0 else None
+        txn['debit'] = abs(amount) if delta < 0 else None
+
+
+def _extract_pdf_rows(pdf_path: str, job_id: str, progress_callback=None) -> list:
     txns = []
     with pdfplumber.open(pdf_path) as pdf:
-        column_headers = {}
-        column_header_top = None
-        for page in pdf.pages:
-            words = page.extract_words(use_text_flow=False, keep_blank_chars=False)
-            words.sort(key=lambda word: (word['top'], word['x0']))
-            header_rows, current, current_top = [], [], None
-            for word in words:
-                if current_top is None or abs(word['top'] - current_top) <= 3:
-                    current.append(word)
-                    current_top = word['top'] if current_top is None else (current_top + word['top']) / 2
-                else:
-                    header_rows.append(current)
-                    current = [word]
-                    current_top = word['top']
-            if current:
-                header_rows.append(current)
-            for row in header_rows:
-                labels = {word['text'].lower().rstrip(':') for word in row}
-                if {'debit', 'credit', 'balance', 'date'}.issubset(labels):
-                    column_header_top = row[0]['top']
-                    for word in row:
-                        label = word['text'].lower().rstrip(':')
-                        if label in {'debit', 'credit', 'balance'}:
-                            column_headers[label] = (word['x0'] + word['x1']) / 2
-                    break
+        page_words = []
+        total_pages = max(1, len(pdf.pages))
+        for page_number, page in enumerate(pdf.pages, start=1):
+            page_words.append(page.extract_words(use_text_flow=False, keep_blank_chars=False))
+            if progress_callback:
+                percent = 5 + int(page_number * 45 / total_pages)
+                progress_callback('extracting', percent, f'Reading PDF page {page_number} of {total_pages}…')
+        column_headers, column_header_top = _find_pdf_column_headers(page_words)
 
         columnar_statement = all(label in column_headers for label in ('debit', 'credit', 'balance'))
 
         if columnar_statement:
+            wrapped_rows = []
+            for pno, words in enumerate(page_words, start=1):
+                if column_header_top < 180 and pno == 1:
+                    continue
+                page_rows = _extract_wrapped_pdf_page(words, column_headers, pno)
+                wrapped_rows.extend(
+                    row for row in page_rows
+                    if row.get('credit') is not None or row.get('debit') is not None
+                )
+                if progress_callback:
+                    percent = 50 + int(pno * 40 / total_pages)
+                    progress_callback('extracting', percent, f'Extracting transactions from page {pno} of {total_pages}…')
+            if wrapped_rows and any(txn.get('credit') is not None or txn.get('debit') is not None for txn in wrapped_rows):
+                _correct_directions_from_balances(wrapped_rows)
+                return wrapped_rows
             if column_header_top < 180:
                 pending_description = []
-                for pno, page in enumerate(pdf.pages, start=1):
-                    words = page.extract_words(use_text_flow=False, keep_blank_chars=False)
+                for pno, words in enumerate(page_words, start=1):
                     words.sort(key=lambda word: (word['top'], word['x0']))
                     rows, current, current_top = [], [], None
                     for word in words:
@@ -911,8 +1599,7 @@ def _extract_pdf_rows(pdf_path: str, job_id: str) -> list:
                 return txns
 
             pending_description = []
-            for pno, page in enumerate(pdf.pages, start=1):
-                words = page.extract_words(use_text_flow=False, keep_blank_chars=False)
+            for pno, words in enumerate(page_words, start=1):
                 words.sort(key=lambda word: (word['top'], word['x0']))
                 rows, current, current_top = [], [], None
                 for word in words:
@@ -933,7 +1620,7 @@ def _extract_pdf_rows(pdf_path: str, job_id: str) -> list:
                     row_text = ' '.join(word['text'] for word in row)
                     row_lower = row_text.lower()
                     date_words = []
-                    date_pattern = re.compile(r'\d{1,2}/[A-Za-z]{3}/\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}')
+                    date_pattern = re.compile(r'\d{1,2}[-/][A-Za-z]{3}[-/]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}')
                     for word in row:
                         if word['x0'] >= 125:
                             continue
@@ -1011,8 +1698,7 @@ def _extract_pdf_rows(pdf_path: str, job_id: str) -> list:
                             txns[-1].update(amounts)
             return txns
 
-        for pno, page in enumerate(pdf.pages, start=1):
-            words = page.extract_words(use_text_flow=False, keep_blank_chars=False)
+        for pno, words in enumerate(page_words, start=1):
             if not words:
                 continue
             words.sort(key=lambda w: (round(w['top'] / 3), w['x0']))
@@ -1045,6 +1731,13 @@ def _extract_pdf_rows(pdf_path: str, job_id: str) -> list:
                     'balance': parsed['balance'],
                     'source_row': f'p{pno}',
                 })
+        if not txns:
+            has_selectable_text = any(page.extract_text() for page in pdf.pages)
+            if not has_selectable_text:
+                raise ValueError(
+                    'This PDF has no selectable text and may be scanned/image-only. '
+                    'OCR is not enabled; upload a text-based PDF or an Excel/CSV export.'
+                )
     return txns
 
 
@@ -1058,56 +1751,77 @@ def _extract_excel_rows(file_path: str) -> list:
     for idx, value in enumerate(rows[0]):
         if value is None:
             continue
-        key = str(value).strip().lower().replace(' ', '')
-        if key in {'date', 'txndate', 'transactiondate'}:
-            header_map['date'] = idx
-        elif key in {'description', 'details', 'narration', 'memo'}:
-            header_map['description'] = idx
-        elif key in {'credit', 'creditamount', 'cr', 'in', 'income', 'deposit'}:
-            header_map['credit'] = idx
-        elif key in {'debit', 'debitamount', 'dr', 'out', 'expense', 'withdrawal'}:
-            header_map['debit'] = idx
-        elif key in {'balance', 'runningbalance', 'balanceamount', 'closingbalance', 'closingbalanceamount'}:
-            header_map['balance'] = idx
+        canonical = _CANONICAL_HEADERS.get(_normalize_header(value))
+        if canonical:
+            header_map.setdefault(canonical, idx)
     extracted = []
+    date_idx = header_map.get('transaction_date', header_map.get('value_date'))
     for row in rows[1:]:
         if not row or all(cell is None or str(cell).strip() == '' for cell in row):
+            continue
+        if date_idx is not None:
+            date_val = row[date_idx] if date_idx < len(row) else None
+            if date_val is None:
+                continue
+            value_date_idx = header_map.get('value_date')
+            value_date = row[value_date_idx] if value_date_idx is not None and value_date_idx < len(row) else None
+
+            def field_value(name):
+                field_idx = header_map.get(name)
+                return row[field_idx] if field_idx is not None and field_idx < len(row) else None
+
+            extracted.append({
+                'txn_date': _normalize_txn_date(str(date_val)),
+                'value_date': _normalize_txn_date(str(value_date)) if value_date is not None else None,
+                'description': str(field_value('description') or '').strip(),
+                'reference': str(field_value('reference') or '').strip(),
+                'currency': str(field_value('currency') or '').strip(),
+                'transaction_type': str(field_value('transaction_type') or '').strip(),
+                'branch': str(field_value('branch') or '').strip(),
+                'credit': _to_decimal(field_value('credit')),
+                'debit': _to_decimal(field_value('debit')),
+                'balance': _to_decimal(field_value('balance')),
+                'source_row': 'excel',
+            })
             continue
         parsed = _parse_statement_row(row)
         if parsed and parsed['txn_date']:
             extracted.append({
                 'txn_date': parsed['txn_date'],
+                'value_date': None,
                 'description': parsed['description'],
+                'reference': '',
+                'currency': '',
+                'transaction_type': '',
+                'branch': '',
                 'credit': parsed['credit'],
                 'debit': parsed['debit'],
                 'balance': parsed['balance'],
                 'source_row': 'excel',
             })
             continue
-        if 'date' not in header_map:
-            continue
-        date_val = row[header_map.get('date', 0)]
-        description = row[header_map.get('description', 1)] if 'description' in header_map else ''
-        credit = row[header_map.get('credit', 2)] if 'credit' in header_map else None
-        debit = row[header_map.get('debit', 3)] if 'debit' in header_map else None
-        balance = row[header_map.get('balance', 4)] if 'balance' in header_map else None
-        if date_val is None:
-            continue
-        extracted.append({
-            'txn_date': _normalize_txn_date(str(date_val)),
-            'description': str(description).strip(),
-            'credit': _to_decimal(credit),
-            'debit': _to_decimal(debit),
-            'balance': _to_decimal(balance),
-            'source_row': 'excel',
-        })
     return extracted
 
 
 def _validate(txns: list) -> list:
     issues = []
     prev = None
-    for i, t in enumerate(txns):
+    dated_txns = [
+        (i, txn) for i, txn in enumerate(txns)
+        if len(str(txn.get('txn_date', '')).strip()) >= 10
+    ]
+    descending_statement = (
+        len(dated_txns) > 1
+        and str(dated_txns[0][1].get('txn_date', '')) > str(dated_txns[-1][1].get('txn_date', ''))
+    )
+    ordered_txns = sorted(
+        enumerate(txns),
+        key=lambda pair: (
+            str(pair[1].get('txn_date', '')),
+            -pair[0] if descending_statement else pair[0],
+        ),
+    )
+    for i, t in ordered_txns:
         if t['credit'] is None and t['debit'] is None:
             issues.append({'rule_id': 'MISSING_AMOUNT', 'severity': 'blocking', 'message': 'No credit or debit amount extracted.', 'source_row': t.get('source_row', i)})
         if t['credit'] is not None and t['debit'] is not None:
@@ -1122,6 +1836,12 @@ def _validate(txns: list) -> list:
 
 
 def _aggregate_monthly_summary(txns: list) -> list:
+    transaction_dates = [
+        str(txn.get('txn_date', '')).strip()
+        for txn in txns
+        if len(str(txn.get('txn_date', '')).strip()) >= 10
+    ]
+    descending_statement = len(transaction_dates) > 1 and transaction_dates[0] > transaction_dates[-1]
     by_month = defaultdict(list)
     for txn in txns:
         date = str(txn.get('txn_date', '')).strip()
@@ -1140,6 +1860,18 @@ def _aggregate_monthly_summary(txns: list) -> list:
         lowest_debit = min(debits) if debits else None
         avg_credit = (highest_credit + lowest_credit) / Decimal('2') if highest_credit is not None and lowest_credit is not None else None
         avg_debit = (highest_debit + lowest_debit) / Decimal('2') if highest_debit is not None and lowest_debit is not None else None
+        ordered_month_rows = sorted(
+            enumerate(rows),
+            key=lambda pair: (
+                str(pair[1].get('txn_date', '')),
+                -pair[0] if descending_statement else pair[0],
+            ),
+            reverse=True,
+        )
+        closing_balance = next(
+            (row['balance'] for _, row in ordered_month_rows if row.get('balance') is not None),
+            None,
+        )
         months.append({
             'month': month,
             'total_credits': total_credits,
@@ -1150,6 +1882,7 @@ def _aggregate_monthly_summary(txns: list) -> list:
             'lowest_debit': lowest_debit,
             'average_highest_and_lowest_credit': avg_credit,
             'average_highest_and_lowest_debit': avg_debit,
+            'closing_balance': closing_balance,
         })
     return months
 
@@ -1168,7 +1901,7 @@ def _build_workbook(txns, months, issues, out_path):
 
     ws = wb.active
     ws.title = 'Monthly Results'
-    add_header(ws, ['Month', 'Total Credits', 'Total Debits', 'Highest CR', 'Lowest CR', 'Highest DR', 'Lowest DR', 'Avg CR range', 'Avg DR range'])
+    add_header(ws, ['Month', 'Total Credits', 'Total Debits', 'Highest CR', 'Lowest CR', 'Highest DR', 'Lowest DR', 'Avg CR range', 'Avg DR range', 'Closing Balance'])
     for m in months:
         ws.append([
             m['month'],
@@ -1180,12 +1913,21 @@ def _build_workbook(txns, months, issues, out_path):
             str(m['lowest_debit']) if m['lowest_debit'] is not None else None,
             str(m['average_highest_and_lowest_credit']) if m['average_highest_and_lowest_credit'] is not None else None,
             str(m['average_highest_and_lowest_debit']) if m['average_highest_and_lowest_debit'] is not None else None,
+            str(m['closing_balance']) if m['closing_balance'] is not None else None,
         ])
 
     ws = wb.create_sheet('Extracted Transactions')
-    add_header(ws, ['Date', 'Description', 'Credit', 'Debit', 'Balance', 'Source'])
+    add_header(ws, ['Date', 'Description', 'Credit', 'Debit', 'Balance', 'Source', 'Value Date', 'Reference', 'Currency', 'Transaction Type', 'Branch'])
     for t in txns:
-        ws.append([t['txn_date'], t['description'], str(t['credit']) if t['credit'] is not None else '0.00', str(t['debit']) if t['debit'] is not None else '0.00', str(t['balance']) if t['balance'] is not None else None, t.get('source_row', '')])
+        ws.append([
+            t['txn_date'], t['description'],
+            str(t['credit']) if t['credit'] is not None else '0.00',
+            str(t['debit']) if t['debit'] is not None else '0.00',
+            str(t['balance']) if t['balance'] is not None else None,
+            t.get('source_row', ''),
+            t.get('value_date'), t.get('reference', ''), t.get('currency', ''),
+            t.get('transaction_type', ''), t.get('branch', ''),
+        ])
 
     ws = wb.create_sheet('Validation')
     add_header(ws, ['Severity', 'Rule', 'Message', 'Source Row'])
@@ -1198,22 +1940,42 @@ def _build_workbook(txns, months, issues, out_path):
 
 
 def _process(job_id: str, file_path: str, workdir: str):
+    current_stage = 'extracting'
     try:
+        _set_job_progress(job_id, current_stage, 2, 'Starting statement extraction…')
         if file_path.lower().endswith('.pdf'):
-            txns = _extract_pdf_rows(file_path, job_id)
+            txns = _extract_pdf_rows(
+                file_path,
+                job_id,
+                lambda stage, progress, message: _set_job_progress(job_id, stage, progress, message),
+            )
         else:
+            _set_job_progress(job_id, current_stage, 20, 'Reading spreadsheet rows…')
             txns = _extract_excel_rows(file_path)
         if not txns:
             raise ValueError('No transactions could be extracted from this file. Check that it contains readable statement rows.')
+        current_stage = 'validating'
+        _set_job_progress(job_id, current_stage, 92, f'Validating {len(txns)} extracted transactions…')
         issues = _validate(txns)
         months = _aggregate_monthly_summary(txns)
+        current_stage = 'building_report'
+        _set_job_progress(job_id, current_stage, 97, 'Building the Excel report…')
         _build_workbook(txns, months, issues, os.path.join(workdir, 'report.xlsx'))
-        _jobs[job_id] = {'status': 'complete', 'transactions': txns, 'issues': issues, 'months': months}
+        _jobs[job_id] = {
+            'status': 'complete', 'stage': 'complete', 'progress': 100,
+            'message': 'Processing complete.',
+            'transactions': txns, 'issues': issues, 'months': months,
+        }
     except Exception as exc:
         logger.exception("Statement processing failed for job %s", job_id)
         error_message = f'{type(exc).__name__}: {exc}'
+        progress = _jobs.get(job_id, {})
         _jobs[job_id] = {
             'status': 'failed',
+            'stage': 'failed',
+            'failed_stage': current_stage,
+            'progress': progress.get('progress', 0),
+            'message': f'Failed during {current_stage}.',
             'transactions': [],
             'issues': [{'rule_id': 'PROCESSING_ERROR', 'severity': 'blocking', 'message': error_message, 'source_row': 'system'}],
             'months': [],
