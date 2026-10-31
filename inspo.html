@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ORBITAL · Analytics Command</title>
+  <!-- Fonts & Icons -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    :root {
+      --bg-deep: #05070f;
+      --bg-panel: rgba(14, 20, 38, 0.65);
+      --border-glow: rgba(64, 224, 255, 0.15);
+      --cyan: #40e0ff;
+      --violet: #9d6bff;
+      --lime: #b6ff5e;
+      --rose: #ff6b9d;
+      --text-dim: #6b7a9e;
+      --text-main: #dbe6ff;
+    }
+
+    body {
+      font-family: 'Space Grotesk', sans-serif;
+      background-color: var(--bg-deep);
+      background-image:
+        radial-gradient(circle at 15% 15%, rgba(64, 224, 255, 0.07) 0%, transparent 40%),
+        radial-gradient(circle at 85% 20%, rgba(157, 107, 255, 0.08) 0%, transparent 45%),
+        radial-gradient(circle at 50% 90%, rgba(182, 255, 94, 0.05) 0%, transparent 50%);
+      color: var(--text-main);
+      min-height: 100vh;
+      padding: 1.5rem;
+      overflow-x: hidden;
+    }
+
+    /* Ambient grid overlay */
+    body::before {
+      content: '';
+      position: fixed;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(64, 224, 255, 0.025) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(64, 224, 255, 0.025) 1px, transparent 1px);
+      background-size: 44px 44px;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .shell {
+      max-width: 1500px;
+      margin: 0 auto;
+      position: relative;
+      z-index: 1;
+      display: grid;
+      grid-template-columns: 78px 1fr;
+      gap: 1.5rem;
+      min-height: calc(100vh - 3rem);
+    }
+
+    /* ===== SIDEBAR (icon rail) ===== */
+    .rail {
+      background: var(--bg-panel);
+      backdrop-filter: blur(18px);
+      border: 1px solid var(--border-glow);
+      border-radius: 26px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 1.5rem 0;
+      gap: 0.6rem;
+      box-shadow: 0 0 40px rgba(64, 224, 255, 0.05);
+    }
+
+    .rail-logo {
+      width: 46px;
+      height: 46px;
+      border-radius: 14px;
+      background: conic-gradient(from 200deg, var(--cyan), var(--violet), var(--lime), var(--cyan));
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.3rem;
+      color: #05070f;
+      margin-bottom: 1.5rem;
+      box-shadow: 0 0 22px rgba(64, 224, 255, 0.5);
+    }
+
+    .rail-btn {
+      width: 46px;
+      height: 46px;
+      border-radius: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-dim);
+      font-size: 1.05rem;
+      cursor: default;
+      transition: 0.2s;
+      border: 1px solid transparent;
+    }
+
+    .rail-btn:hover {
+      color: var(--cyan);
+      background: rgba(64, 224, 255, 0.07);
+      border-color: var(--border-glow);
+    }
+
+    .rail-btn.active {
+      color: var(--cyan);
+      background: rgba(64, 224, 255, 0.1);
+      border-color: rgba(64, 224, 255, 0.35);
+      box-shadow: inset 0 0 14px rgba(64, 224, 255, 0.12);
+    }
+
+    .rail-spacer { flex: 1; }
+
+    .rail-avatar {
+      width: 42px;
+      height: 42px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--violet), var(--cyan));
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 0.85rem;
+      color: #05070f;
+      border: 2px solid rgba(64, 224, 255, 0.4);
+    }
+
+    /* ===== MAIN AREA ===== */
+    .content {
+      display: flex;
+      flex-direction: column;
+      gap: 1.4rem;
+    }
+
+    /* --- HEADER --- */
+    .head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 1rem;
+      padding: 0.2rem 0.4rem;
+    }
+
+    .head-left h1 {
+      font-size: 1.65rem;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+    }
+
+    .head-left h1 .live-dot {
+      width: 9px;
+      height: 9px;
+      background: var(--lime);
+      border-radius: 50%;
+      box-shadow: 0 0 10px var(--lime), 0 0 20px var(--lime);
+      animation: pulse 1.8s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.5; transform: scale(0.85); }
+    }
+
+    .head-left p {
+      font-size: 0.82rem;
+      color: var(--text-dim);
+      margin-top: 0.25rem;
+      font-family: 'JetBrains Mono', monospace;
+      letter-spacing: 0.3px;
+    }
+
+    .head-right {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+    }
+
+    .search-box {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-glow);
+      border-radius: 40px;
+      padding: 0.6rem 1.2rem;
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      color: var(--text-dim);
+      font-size: 0.85rem;
+      min-width: 220px;
+      backdrop-filter: blur(12px);
+    }
+
+    .search-box i { color: var(--cyan); font-size: 0.9rem; }
+    .search-box span { color: var(--text-dim); }
+
+    .head-actions {
+      display: flex;
+      gap: 0.7rem;
+    }
+
+    .icon-btn {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-glow);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-dim);
+      font-size: 1rem;
+      cursor: default;
+      backdrop-filter: blur(12px);
+      position: relative;
+      transition: 0.2s;
+    }
+
+    .icon-btn:hover { color: var(--cyan); border-color: rgba(64, 224, 255, 0.4); }
+
+    .icon-btn .ping {
+      position: absolute;
+      top: 9px; right: 10px;
+      width: 7px; height: 7px;
+      background: var(--rose);
+      border-radius: 50%;
+      box-shadow: 0 0 8px var(--rose);
+    }
+
+    /* --- STAT STRIP --- */
+    .stat-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 1.2rem;
+    }
+
+    .stat {
+      background: var(--bg-panel);
+      backdrop-filter: blur(18px);
+      border: 1px solid var(--border-glow);
+      border-radius: 22px;
+      padding: 1.2rem 1.3rem;
+      position: relative;
+      overflow: hidden;
+      transition: 0.25s;
+    }
+
+    .stat::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, var(--cyan), transparent);
+      opacity: 0.5;
+    }
+
+    .stat:hover {
+      border-color: rgba(64, 224, 255, 0.35);
+      transform: translateY(-3px);
+      box-shadow: 0 10px 30px -12px rgba(64, 224, 255, 0.25);
+    }
+
+    .stat-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      margin-bottom: 1rem;
+    }
+
+    .stat-label {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 1.2px;
+      color: var(--text-dim);
+      font-weight: 500;
+    }
+
+    .stat-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.95rem;
+    }
+
+    .stat-icon.cyan { background: rgba(64, 224, 255, 0.12); color: var(--cyan); }
+    .stat-icon.violet { background: rgba(157, 107, 255, 0.12); color: var(--violet); }
+    .stat-icon.lime { background: rgba(182, 255, 94, 0.12); color: var(--lime); }
+    .stat-icon.rose { background: rgba(255, 107, 157, 0.12); color: var(--rose); }
+
+    .stat-value {
+      font-size: 2rem;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1;
+      margin-bottom: 0.6rem;
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    .stat-value.cyan { color: var(--cyan); text-shadow: 0 0 24px rgba(64, 224, 255, 0.4); }
+    .stat-value.violet { color: var(--violet); text-shadow: 0 0 24px rgba(157, 107, 255, 0.4); }
+    .stat-value.lime { color: var(--lime); text-shadow: 0 0 24px rgba(182, 255, 94, 0.35); }
+    .stat-value.rose { color: var(--rose); text-shadow: 0 0 24px rgba(255, 107, 157, 0.4); }
+
+    .stat-delta {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.78rem;
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    .stat-delta.up { color: var(--lime); }
+    .stat-delta.down { color: var(--rose); }
+    .stat-delta .muted { color: var(--text-dim); }
+
+    /* --- BIG PANEL GRID --- */
+    .panel-grid {
+      display: grid;
+      grid-template-columns: 1.5fr 1fr;
+      gap: 1.4rem;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      backdrop-filter: blur(18px);
+      border: 1px solid var(--border-glow);
+      border-radius: 26px;
+      padding: 1.5rem;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 1.4rem;
+    }
+
+    .panel-head h2 {
+      font-size: 1rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      letter-spacing: 0.2px;
+    }
+
+    .panel-head h2 i {
+      color: var(--cyan);
+      font-size: 0.95rem;
+    }
+
+    .panel-chip {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.68rem;
+      padding: 0.35rem 0.8rem;
+      border-radius: 30px;
+      border: 1px solid var(--border-glow);
+      color: var(--text-dim);
+      letter-spacing: 0.4px;
+      background: rgba(64, 224, 255, 0.04);
+    }
+
+    /* --- RADAR / GLOBE VISUAL --- */
+    .globe-panel {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .globe-stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      min-height: 280px;
+    }
+
+    .globe {
+      width: 240px;
+      height: 240px;
+      border-radius: 50%;
+      position: relative;
+      background:
+        radial-gradient(circle at 35% 30%, rgba(64, 224, 255, 0.25), transparent 55%),
+        radial-gradient(circle at 70% 70%, rgba(157, 107, 255, 0.3), transparent 55%),
+        radial-gradient(circle at 50% 50%, #0a1428, #05070f 80%);
+      box-shadow:
+        inset 0 0 50px rgba(64, 224, 255, 0.18),
+        0 0 70px rgba(64, 224, 255, 0.12),
+        0 0 130px rgba(157, 107, 255, 0.08);
+      border: 1px solid rgba(64, 224, 255, 0.25);
+    }
+
+    .globe::before {
+      content: '';
+      position: absolute;
+      inset: 14px;
+      border-radius: 50%;
+      border: 1px dashed rgba(64, 224, 255, 0.18);
+    }
+
+    .globe::after {
+      content: '';
+      position: absolute;
+      inset: 46px;
+      border-radius: 50%;
+      border: 1px solid rgba(157, 107, 255, 0.18);
+    }
+
+    .orbit {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      animation: spin 18s linear infinite;
+    }
+
+    .orbit-2 { animation-duration: 26s; animation-direction: reverse; }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .orbit .node {
+      position: absolute;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      top: -5px; left: 50%;
+      transform: translateX(-50%);
+      background: var(--cyan);
+      box-shadow: 0 0 12px var(--cyan), 0 0 24px var(--cyan);
+    }
+
+    .orbit-2 .node {
+      background: var(--violet);
+      box-shadow: 0 0 12px var(--violet), 0 0 24px var(--violet);
+    }
+
+    .globe-core {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: radial-gradient(circle, #fff, var(--cyan) 60%, transparent);
+      box-shadow: 0 0 30px var(--cyan), 0 0 60px var(--cyan);
+    }
+
+    .globe-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.8rem;
+      margin-top: 1rem;
+    }
+
+    .globe-stat {
+      text-align: center;
+      padding: 0.7rem 0.4rem;
+      border-radius: 14px;
+      background: rgba(64, 224, 255, 0.04);
+      border: 1px solid rgba(64, 224, 255, 0.1);
+    }
+
+    .globe-stat .val {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 1.05rem;
+      font-weight: 600;
+      color: var(--cyan);
+    }
+
+    .globe-stat .lbl {
+      font-size: 0.62rem;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: var(--text-dim);
+      margin-top: 0.2rem;
+    }
+
+    /* --- ACTIVITY LIST / STREAM --- */
+    .stream {
+      display: flex;
+      flex-direction: column;
+      gap: 0.7rem;
+    }
+
+    .stream-item {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      padding: 0.8rem 1rem;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px solid rgba(64, 224, 255, 0.06);
+      transition: 0.2s;
+    }
+
+    .stream-item:hover {
+      background: rgba(64, 224, 255, 0.04);
+      border-color: rgba(64, 224, 255, 0.2);
+    }
+
+    .stream-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.9rem;
+      flex-shrink: 0;
+    }
+
+    .stream-icon.cyan { background: rgba(64, 224, 255, 0.1); color: var(--cyan); }
+    .stream-icon.violet { background: rgba(157, 107, 255, 0.1); color: var(--violet); }
+    .stream-icon.lime { background: rgba(182, 255, 94, 0.1); color: var(--lime); }
+    .stream-icon.rose { background: rgba(255, 107, 157, 0.1); color: var(--rose); }
+
+    .stream-info { flex: 1; min-width: 0; }
+
+    .stream-info .title {
+      font-size: 0.85rem;
+      font-weight: 500;
+      color: var(--text-main);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .stream-info .meta {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.68rem;
+      color: var(--text-dim);
+      margin-top: 0.15rem;
+      letter-spacing: 0.2px;
+    }
+
+    .stream-tag {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.65rem;
+      padding: 0.2rem 0.6rem;
+      border-radius: 20px;
+      white-space: nowrap;
+    }
+
+    .stream-tag.live {
+      background: rgba(182, 255, 94, 0.1);
+      color: var(--lime);
+      border: 1px solid rgba(182, 255, 94, 0.3);
+    }
+
+    .stream-tag.warn {
+      background: rgba(255, 107, 157, 0.1);
+      color: var(--rose);
+      border: 1px solid rgba(255, 107, 157, 0.3);
+    }
+
+    /* --- WAVE CHART --- */
+    .wave-panel {
+      grid-column: 1 / -1;
+    }
+
+    .wave-container {
+      display: flex;
+      align-items: flex-end;
+      gap: 0.4rem;
+      height: 120px;
+      padding: 0 0.3rem;
+      margin-top: 0.6rem;
+    }
+
+    .wave-bar {
+      flex: 1;
+      border-radius: 6px 6px 3px 3px;
+      background: linear-gradient(to top, var(--violet), var(--cyan));
+      height: var(--h);
+      opacity: 0.85;
+      transition: 0.2s;
+      box-shadow: 0 0 14px rgba(64, 224, 255, 0.15);
+      position: relative;
+    }
+
+    .wave-bar:hover {
+      opacity: 1;
+      box-shadow: 0 0 22px rgba(64, 224, 255, 0.5);
+    }
+
+    .wave-labels {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 0.7rem;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.65rem;
+      color: var(--text-dim);
+      letter-spacing: 0.3px;
+    }
+
+    /* Responsive */
+    @media (max-width: 1180px) {
+      .stat-strip { grid-template-columns: repeat(2, 1fr); }
+      .panel-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 900px) {
+      .shell { grid-template-columns: 1fr; }
+      .rail {
+        flex-direction: row;
+        padding: 0.8rem 1rem;
+        border-radius: 20px;
+        justify-content: flex-start;
+      }
+      .rail-logo { margin-bottom: 0; margin-right: 0.5rem; }
+      .rail-spacer { display: none; }
+      .rail-avatar { margin-left: auto; }
+    }
+
+    @media (max-width: 640px) {
+      body { padding: 1rem; }
+      .stat-strip { grid-template-columns: 1fr; }
+      .head-right { width: 100%; }
+      .search-box { flex: 1; min-width: auto; }
+      .globe { width: 190px; height: 190px; }
+      .globe-stage { min-height: 220px; }
+    }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #05070f; }
+    ::-webkit-scrollbar-thumb { background: #1f2a44; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #2f3f66; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+
+    <!-- ===== SIDEBAR RAIL ===== -->
+    <aside class="rail">
+      <div class="rail-logo"><i class="fas fa-satellite-dish"></i></div>
+      <div class="rail-btn active"><i class="fas fa-chart-pie"></i></div>
+      <div class="rail-btn"><i class="fas fa-network-wired"></i></div>
+      <div class="rail-btn"><i class="fas fa-database"></i></div>
+      <div class="rail-btn"><i class="fas fa-robot"></i></div>
+      <div class="rail-btn"><i class="fas fa-shield-halved"></i></div>
+      <div class="rail-spacer"></div>
+      <div class="rail-btn"><i class="fas fa-gear"></i></div>
+      <div class="rail-avatar">AX</div>
+    </aside>
+
+    <!-- ===== MAIN CONTENT ===== -->
+    <main class="content">
+
+      <!-- HEADER -->
+      <header class="head">
+        <div class="head-left">
+          <h1>Orbital Command <span class="live-dot"></span></h1>
+          <p>// NODE_CLUSTER: 7f3a · REGION: GLOBAL · SYNC: STABLE</p>
+        </div>
+        <div class="head-right">
+          <div class="search-box">
+            <i class="fas fa-magnifying-glass"></i>
+            <span>Search metrics, nodes, alerts...</span>
+          </div>
+          <div class="head-actions">
+            <div class="icon-btn">
+              <i class="fas fa-bell"></i>
+              <span class="ping"></span>
+            </div>
+            <div class="icon-btn"><i class="fas fa-sliders"></i></div>
+          </div>
+        </div>
+      </header>
+
+      <!-- STAT STRIP -->
+      <section class="stat-strip">
+        <div class="stat">
+          <div class="stat-top">
+            <span class="stat-label">Throughput</span>
+            <div class="stat-icon cyan"><i class="fas fa-bolt"></i></div>
+          </div>
+          <div class="stat-value cyan">2.84M</div>
+          <div class="stat-delta up">
+            <i class="fas fa-arrow-trend-up"></i> +18.3% <span class="muted">vs prev cycle</span>
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat-top">
+            <span class="stat-label">Active Nodes</span>
+            <div class="stat-icon violet"><i class="fas fa-server"></i></div>
+          </div>
+          <div class="stat-value violet">1,284</div>
+          <div class="stat-delta up">
+            <i class="fas fa-arrow-trend-up"></i> +42 <span class="muted">this hour</span>
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat-top">
+            <span class="stat-label">Data Ingest</span>
+            <div class="stat-icon lime"><i class="fas fa-wave-square"></i></div>
+          </div>
+          <div class="stat-value lime">874<span style="font-size:1rem">GB</span></div>
+          <div class="stat-delta up">
+            <i class="fas fa-arrow-trend-up"></i> +6.1% <span class="muted">capacity</span>
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat-top">
+            <span class="stat-label">Anomalies</span>
+            <div class="stat-icon rose"><i class="fas fa-triangle-exclamation"></i></div>
+          </div>
+          <div class="stat-value rose">07</div>
+          <div class="stat-delta down">
+            <i class="fas fa-arrow-trend-down"></i> -2 <span class="muted">last 24h</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL GRID (Globe + Activity) -->
+      <div class="panel-grid">
+
+        <!-- GLOBE / NETWORK VISUAL -->
+        <div class="panel globe-panel">
+          <div class="panel-head">
+            <h2><i class="fas fa-globe"></i> Global Network Mesh</h2>
+            <span class="panel-chip">LIVE · 7 REGIONS</span>
+          </div>
+          <div class="globe-stage">
+            <div class="globe">
+              <div class="orbit"><span class="node"></span></div>
+              <div class="orbit orbit-2"><span class="node"></span></div>
+              <div class="globe-core"></div>
+            </div>
+          </div>
+          <div class="globe-stats">
+            <div class="globe-stat"><div class="val">99.98%</div><div class="lbl">Uptime</div></div>
+            <div class="globe-stat"><div class="val">12ms</div><div class="lbl">Latency</div></div>
+            <div class="globe-stat"><div class="val">4.2TB/s</div><div class="lbl">Bandwidth</div></div>
+          </div>
+        </div>
+
+        <!-- ACTIVITY STREAM -->
+        <div class="panel">
+          <div class="panel-head">
+            <h2><i class="fas fa-tower-broadcast"></i> Event Stream</h2>
+            <span class="panel-chip">REALTIME</span>
+          </div>
+          <div class="stream">
+            <div class="stream-item">
+              <div class="stream-icon cyan"><i class="fas fa-microchip"></i></div>
+              <div class="stream-info">
+                <div class="title">AI Inference Cluster #7 online</div>
+                <div class="meta">NODE-7F3A · 14ms ago</div>
+              </div>
+              <span class="stream-tag live">LIVE</span>
+            </div>
+            <div class="stream-item">
+              <div class="stream-icon violet"><i class="fas fa-diagram-project"></i></div>
+              <div class="stream-info">
+                <div class="title">Data pipeline rebalanced · EU-West</div>
+                <div class="meta">PIPE-4B2C · 42ms ago</div>
+              </div>
+              <span class="stream-tag live">SYNC</span>
+            </div>
+            <div class="stream-item">
+              <div class="stream-icon rose"><i class="fas fa-triangle-exclamation"></i></div>
+              <div class="stream-info">
+                <div class="title">Anomaly detected in shard 0x9F</div>
+                <div class="meta">SHARD-9F · 1.2s ago</div>
+              </div>
+              <span class="stream-tag warn">ALERT</span>
+            </div>
+            <div class="stream-item">
+              <div class="stream-icon lime"><i class="fas fa-cloud-arrow-up"></i></div>
+              <div class="stream-info">
+                <div class="title">Snapshot backup complete · 142GB</div>
+                <div class="meta">BACKUP-22 · 3s ago</div>
+              </div>
+              <span class="stream-tag live">OK</span>
+            </div>
+            <div class="stream-item">
+              <div class="stream-icon cyan"><i class="fas fa-key"></i></div>
+              <div class="stream-info">
+                <div class="title">Zero-trust handshake · new session</div>
+                <div class="meta">AUTH-88 · 5s ago</div>
+              </div>
+              <span class="stream-tag live">AUTH</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- WAVE CHART PANEL (full width) -->
+      <div class="panel wave-panel">
+        <div class="panel-head">
+          <h2><i class="fas fa-chart-column"></i> Ingest Volume · 24H Spectrum</h2>
+          <span class="panel-chip">UTC · AUTO-REFRESH</span>
+        </div>
+        <div class="wave-container">
+          <div class="wave-bar" style="--h: 38%"></div>
+          <div class="wave-bar" style="--h: 52%"></div>
+          <div class="wave-bar" style="--h: 44%"></div>
+          <div class="wave-bar" style="--h: 68%"></div>
+          <div class="wave-bar" style="--h: 56%"></div>
+          <div class="wave-bar" style="--h: 82%"></div>
+          <div class="wave-bar" style="--h: 74%"></div>
+          <div class="wave-bar" style="--h: 90%"></div>
+          <div class="wave-bar" style="--h: 64%"></div>
+          <div class="wave-bar" style="--h: 48%"></div>
+          <div class="wave-bar" style="--h: 72%"></div>
+          <div class="wave-bar" style="--h: 58%"></div>
+          <div class="wave-bar" style="--h: 46%"></div>
+          <div class="wave-bar" style="--h: 80%"></div>
+          <div class="wave-bar" style="--h: 66%"></div>
+          <div class="wave-bar" style="--h: 42%"></div>
+          <div class="wave-bar" style="--h: 54%"></div>
+          <div class="wave-bar" style="--h: 76%"></div>
+          <div class="wave-bar" style="--h: 60%"></div>
+          <div class="wave-bar" style="--h: 88%"></div>
+        </div>
+        <div class="wave-labels">
+          <span>00:00</span>
+          <span>04:00</span>
+          <span>08:00</span>
+          <span>12:00</span>
+          <span>16:00</span>
+          <span>20:00</span>
+          <span>NOW</span>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</body>
+</html>

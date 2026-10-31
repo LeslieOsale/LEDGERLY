@@ -19,7 +19,7 @@ from cachetools import TTLCache
 from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 JOB_TTL_SECONDS = 15 * 60
@@ -288,6 +288,127 @@ BASE_HTML = """<!doctype html>
     .flow-step {{ display:flex; align-items:center; gap:9px; margin-top:10px; color:var(--ink-2); font-size:12px; font-weight:650; }}
     .flow-step b {{ display:grid; place-items:center; width:22px; height:22px; border-radius:50%; background:#e7f2ec; color:var(--green); font-size:11px; }}
     @keyframes entry-rise {{ from {{ opacity:0; transform:translateY(12px); }} to {{ opacity:1; transform:translateY(0); }} }}
+    .dashboard-page {{ --dash-bg:#070b13; --dash-panel:#0d1522; --dash-panel-raised:#111c2c; --dash-line:rgba(127,179,211,.14); --dash-cyan:#54e4e0; --dash-violet:#ae8aff; --dash-lime:#b7f477; --dash-text:#e7f0fa; --dash-muted:#899bb2; color:var(--dash-text); background-color:var(--dash-bg); background-image:radial-gradient(ellipse at 12% 0%,rgba(42,172,192,.12),transparent 38%),radial-gradient(ellipse at 92% 8%,rgba(130,92,218,.12),transparent 34%),linear-gradient(180deg,#070b13,#0a101b 58%,#070b13); background-attachment:fixed; }}
+    body.dashboard-page:has(.entry-shell)::after {{ opacity:.18; mix-blend-mode:screen; }}
+    .dashboard-page::before {{ content:""; position:fixed; inset:0; z-index:-1; pointer-events:none; background-image:linear-gradient(rgba(84,228,224,.025) 1px,transparent 1px),linear-gradient(90deg,rgba(84,228,224,.025) 1px,transparent 1px); background-size:42px 42px; mask-image:linear-gradient(to bottom,black,transparent 86%); }}
+    .dashboard-page .site-header {{ background:rgba(7,11,19,.78); border-color:var(--dash-line); }}
+    .dashboard-page .header-inner {{ max-width:1320px; }}
+    .dashboard-page .menu-toggle {{ color:var(--dash-cyan); background:var(--dash-panel); border-color:var(--dash-line); }}
+    .dashboard-page .brand {{ color:var(--dash-text); }}
+    .dashboard-page .brand img {{ filter:brightness(1.35) saturate(1.15) drop-shadow(0 0 8px rgba(84,228,224,.18)); }}
+    .dashboard-page .brand .name {{ font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; letter-spacing:-.04em; }}
+    .dashboard-page .brand .tag {{ color:var(--dash-muted); border-color:var(--dash-line); }}
+    .dashboard-page .app-sidebar {{ background:rgba(11,17,28,.97); border-color:var(--dash-line); }}
+    .dashboard-page .side-nav a {{ color:var(--dash-muted); }}
+    .dashboard-page .side-nav a:hover,.dashboard-page .side-nav a[aria-current="page"] {{ color:var(--dash-cyan); background:rgba(84,228,224,.09); }}
+    .dashboard-page .sidebar-credit {{ color:var(--dash-muted); border-color:var(--dash-line); }}
+    .dashboard-page main {{ max-width:1320px; padding-top:34px; }}
+    .dashboard-page h1,.dashboard-page h2,.dashboard-page h3 {{ font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
+    .dashboard-page .entry-shell {{ max-width:none; }}
+    .dashboard-page .entry-topline {{ padding-bottom:14px; color:var(--dash-muted); font:11px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.08em; text-transform:uppercase; }}
+    .dashboard-page .live-mark {{ color:var(--dash-cyan); }}
+    .dashboard-page .live-mark i {{ background:var(--dash-lime); box-shadow:0 0 0 4px rgba(183,244,119,.1),0 0 16px rgba(183,244,119,.5); animation:dashboard-pulse 2s ease-in-out infinite; }}
+    .dashboard-page .entry-hero {{ display:grid; grid-template-columns:minmax(0,1.15fr) minmax(290px,.85fr); align-items:center; gap:clamp(28px,5vw,76px); padding:4px 0 30px; }}
+    .dashboard-page .entry-intro {{ max-width:850px; padding:24px 0; }}
+    .dashboard-page .entry-intro h1 {{ max-width:800px; margin-bottom:14px; font-size:clamp(38px,5.3vw,64px); line-height:1.02; letter-spacing:-.055em; }}
+    .dashboard-page .entry-intro h1 span {{ color:var(--dash-cyan); background:linear-gradient(100deg,#54e4e0 8%,#a7f2e7 48%,#ae8aff 100%); background-clip:text; -webkit-text-fill-color:transparent; filter:drop-shadow(0 0 24px rgba(84,228,224,.16)); }}
+    .dashboard-page .entry-intro .lead {{ max-width:640px; color:#aab8ca; font-size:16px; }}
+    .dashboard-page .entry-actions {{ gap:14px; }}
+    .dashboard-page .btn {{ color:#071318; background:linear-gradient(135deg,#83f2dd,#58d5d9); border:1px solid rgba(125,244,229,.48); box-shadow:0 8px 26px -12px rgba(84,228,224,.6); transition:transform .18s ease,filter .18s ease,box-shadow .18s ease; }}
+    .dashboard-page .btn:hover {{ transform:translateY(-2px); filter:brightness(1.08); box-shadow:0 12px 30px -12px rgba(84,228,224,.62); }}
+    .dashboard-page .btn.secondary {{ color:var(--dash-text); background:rgba(17,28,44,.78); border-color:var(--dash-line); box-shadow:none; }}
+    .dashboard-page .btn.secondary:hover {{ color:var(--dash-cyan); border-color:rgba(84,228,224,.4); }}
+    .dashboard-page .entry-note {{ color:var(--dash-muted); font:11px ui-monospace,"SF Mono",Menlo,monospace; }}
+    .dashboard-page .hero-signal {{ position:relative; display:grid; place-items:center; min-height:310px; overflow:hidden; border:1px solid var(--dash-line); border-radius:22px; background:radial-gradient(ellipse at 50% 48%,rgba(84,228,224,.1),transparent 43%),linear-gradient(rgba(84,228,224,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(84,228,224,.035) 1px,transparent 1px),linear-gradient(145deg,rgba(15,26,41,.96),rgba(8,14,24,.88)); background-size:auto,28px 28px,28px 28px,auto; box-shadow:inset 0 0 60px rgba(84,228,224,.035),0 24px 54px -40px rgba(84,228,224,.32); }}
+    .dashboard-page .hero-signal::before,.dashboard-page .hero-signal::after {{ content:""; position:absolute; border:1px solid rgba(84,228,224,.08); border-radius:50%; }}
+    .dashboard-page .hero-signal::before {{ width:270px; height:270px; }}
+    .dashboard-page .hero-signal::after {{ width:210px; height:210px; border-style:dashed; border-color:rgba(174,138,255,.2); animation:dashboard-orbit 36s linear infinite; }}
+    .dashboard-page .signal-core {{ position:relative; z-index:1; display:grid; place-items:center; width:112px; height:112px; border:1px solid rgba(84,228,224,.38); border-radius:50%; background:radial-gradient(circle at 35% 30%,rgba(84,228,224,.2),transparent 60%),#0c1826; box-shadow:0 0 35px rgba(84,228,224,.14),inset 0 0 24px rgba(84,228,224,.1); }}
+    .dashboard-page .signal-core::before {{ content:""; position:absolute; inset:-10px; border:1px solid rgba(84,228,224,.12); border-radius:50%; }}
+    .dashboard-page .signal-core svg {{ width:42px; height:42px; fill:none; stroke:var(--dash-cyan); stroke-width:1.35; stroke-linecap:round; stroke-linejoin:round; filter:drop-shadow(0 0 8px rgba(84,228,224,.45)); }}
+    .dashboard-page .signal-orbit {{ position:absolute; z-index:1; width:244px; height:244px; border:1px solid rgba(84,228,224,.15); border-radius:50%; animation:dashboard-orbit 24s linear infinite; }}
+    .dashboard-page .signal-orbit::before,.dashboard-page .signal-orbit::after {{ content:""; position:absolute; width:8px; height:8px; border-radius:50%; background:var(--dash-cyan); box-shadow:0 0 14px var(--dash-cyan); }}
+    .dashboard-page .signal-orbit::before {{ top:31px; left:31px; }}
+    .dashboard-page .signal-orbit::after {{ right:16px; bottom:54px; width:6px; height:6px; background:var(--dash-violet); box-shadow:0 0 14px var(--dash-violet); }}
+    .dashboard-page .signal-chip {{ position:absolute; z-index:2; display:grid; gap:3px; padding:9px 12px; border:1px solid rgba(127,179,211,.18); border-radius:10px; background:rgba(8,15,25,.86); box-shadow:0 10px 22px rgba(0,0,0,.2); backdrop-filter:blur(10px); }}
+    .dashboard-page .signal-chip span {{ color:var(--dash-muted); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.1em; }}
+    .dashboard-page .signal-chip strong {{ color:var(--dash-text); font-size:11px; font-weight:600; }}
+    .dashboard-page .signal-chip.ingest {{ top:16%; left:5%; }}
+    .dashboard-page .signal-chip.review {{ top:44%; right:3%; }}
+    .dashboard-page .signal-chip.export {{ bottom:12%; left:12%; }}
+    .dashboard-page .scenario-board {{ position:relative; border-color:var(--dash-line); border-radius:20px; background:rgba(11,17,28,.83); box-shadow:0 26px 72px -42px rgba(0,0,0,.92),0 0 48px rgba(84,228,224,.04); backdrop-filter:blur(16px); }}
+    .dashboard-page .scenario-board::before {{ content:""; position:absolute; top:0; left:12%; right:12%; height:1px; background:linear-gradient(90deg,transparent,rgba(84,228,224,.58),transparent); }}
+    .dashboard-page .scenario-top {{ padding:18px 22px; border-color:var(--dash-line); }}
+    .dashboard-page .scenario-title {{ color:var(--dash-text); font-size:15px; }}
+    .dashboard-page .scenario-tag {{ border:1px solid rgba(174,138,255,.2); border-radius:999px; background:rgba(174,138,255,.1); color:#c2aaff; font:10px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.06em; }}
+    .dashboard-page .scenario-period {{ color:var(--dash-muted); font:10px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.06em; }}
+    .dashboard-page .scenario-stats {{ gap:12px; padding:16px 18px 18px; border-color:var(--dash-line); }}
+    .dashboard-page .scenario-stat {{ position:relative; overflow:hidden; padding:16px 18px; border:1px solid var(--dash-line); border-radius:14px; background:linear-gradient(145deg,rgba(20,33,51,.88),rgba(12,21,34,.76)); transition:transform .2s ease,border-color .2s ease,box-shadow .2s ease; }}
+    .dashboard-page .scenario-stat::before {{ content:""; position:absolute; top:0; left:14px; right:14px; height:1px; background:linear-gradient(90deg,transparent,var(--dash-cyan),transparent); opacity:.5; }}
+    .dashboard-page .scenario-stat:nth-child(2)::before {{ background:linear-gradient(90deg,transparent,var(--dash-violet),transparent); }}
+    .dashboard-page .scenario-stat:nth-child(3)::before {{ background:linear-gradient(90deg,transparent,var(--dash-lime),transparent); }}
+    .dashboard-page .scenario-stat:nth-child(4)::before {{ background:linear-gradient(90deg,transparent,#79aaff,transparent); }}
+    .dashboard-page .scenario-stat:hover {{ transform:translateY(-3px); border-color:rgba(84,228,224,.36); box-shadow:0 12px 30px -18px rgba(84,228,224,.3); }}
+    .dashboard-page .scenario-stat:last-child {{ border-right:1px solid var(--dash-line); }}
+    .dashboard-page .scenario-stat-top {{ display:flex; align-items:center; justify-content:space-between; gap:10px; }}
+    .dashboard-page .scenario-stat-top svg {{ width:22px; height:22px; flex:none; fill:none; stroke:var(--dash-cyan); stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; opacity:.9; }}
+    .dashboard-page .scenario-stat:nth-child(2) .scenario-stat-top svg {{ stroke:var(--dash-violet); }}
+    .dashboard-page .scenario-stat:nth-child(3) .scenario-stat-top svg {{ stroke:var(--dash-lime); }}
+    .dashboard-page .scenario-stat:nth-child(4) .scenario-stat-top svg {{ stroke:#79aaff; }}
+    .dashboard-page .scenario-stat span {{ color:var(--dash-muted); font-size:10px; letter-spacing:.1em; }}
+    .dashboard-page .scenario-stat strong {{ color:var(--dash-cyan); font:600 clamp(17px,2vw,24px) ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:-.045em; }}
+    .dashboard-page .scenario-stat:nth-child(2) strong {{ color:var(--dash-violet); }}
+    .dashboard-page .scenario-stat:nth-child(3) strong {{ color:var(--dash-lime); }}
+    .dashboard-page .scenario-stat small {{ color:var(--dash-muted); font-size:11px; }}
+    .dashboard-page .scenario-charts {{ grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; padding:0 18px 18px; }}
+    .dashboard-page .scenario-chart {{ padding:18px; border:1px solid var(--dash-line); border-radius:14px; background:rgba(15,24,38,.78); }}
+    .dashboard-page .scenario-chart + .scenario-chart {{ border-left:1px solid var(--dash-line); }}
+    .dashboard-page .scenario-chart h2 {{ color:var(--dash-text); font-size:14px; }}
+    .dashboard-page .scenario-chart p {{ color:var(--dash-muted); font-size:11px; }}
+    .dashboard-page .scenario-chart .chart-caption {{ color:var(--dash-muted); }}
+    .dashboard-page .scenario-chart .chart-legend {{ color:#bdcad9; font-size:11px; }}
+    .dashboard-page .scenario-chart .chart-legend b {{ color:var(--dash-text); }}
+    .dashboard-page .scenario-chart .chart-controls {{ gap:7px; }}
+    .dashboard-page .scenario-chart .chart-controls label {{ border-color:var(--dash-line); border-radius:7px; background:rgba(255,255,255,.025); color:#bdcad9; }}
+    .dashboard-page .scenario-chart .chart-controls input {{ accent-color:var(--dash-cyan); }}
+    .dashboard-page .scenario-chart .flow-step {{ color:#bdcad9; }}
+    .dashboard-page .scenario-chart .flow-step b {{ color:var(--dash-cyan); background:rgba(84,228,224,.1); font-family:ui-monospace,"SF Mono",Menlo,monospace; }}
+    .dashboard-page .scenario-footer {{ background:rgba(7,12,20,.62); border-color:var(--dash-line); color:var(--dash-muted); }}
+    .dashboard-page .scenario-footer a,.dashboard-page .entry-lower a {{ color:var(--dash-cyan); }}
+    .dashboard-page .entry-lower {{ gap:14px; border-color:var(--dash-line); }}
+    .dashboard-page .entry-lower > div {{ padding:18px; border:1px solid var(--dash-line); border-radius:14px; background:rgba(13,21,34,.72); }}
+    .dashboard-page .entry-lower > div {{ transition:transform .2s ease,border-color .2s ease,background .2s ease; }}
+    .dashboard-page .entry-lower > div:hover {{ transform:translateY(-2px); border-color:rgba(84,228,224,.28); background:rgba(17,28,44,.82); }}
+    .dashboard-page .entry-lower h2 {{ color:var(--dash-text); }}
+    .dashboard-page .entry-lower p {{ color:var(--dash-muted); }}
+    .dashboard-page :focus-visible {{ outline-color:var(--dash-cyan); }}
+    .dashboard-page .entry-topline {{ position:relative; border-bottom:1px solid var(--dash-line); }}
+    .dashboard-page .entry-topline::after {{ content:""; position:absolute; right:0; bottom:-1px; width:clamp(72px,12vw,160px); height:1px; background:linear-gradient(90deg,transparent,var(--dash-cyan)); opacity:.7; }}
+    .dashboard-page .hero-signal {{ animation:dashboard-signal-breathe 8s ease-in-out infinite; }}
+    .dashboard-page .signal-core {{ animation:dashboard-core-pulse 3.4s ease-in-out infinite; }}
+    .dashboard-page .signal-chip {{ transition:border-color .2s ease,transform .2s ease,box-shadow .2s ease; }}
+    .dashboard-page .hero-signal:hover .signal-chip {{ border-color:rgba(84,228,224,.32); box-shadow:0 10px 24px rgba(0,0,0,.26),0 0 18px rgba(84,228,224,.08); }}
+    .dashboard-page .scenario-board {{ isolation:isolate; }}
+    .dashboard-page .scenario-board::after {{ content:""; position:absolute; z-index:0; top:0; bottom:0; left:-36%; width:28%; pointer-events:none; background:linear-gradient(90deg,transparent,rgba(84,228,224,.045),transparent); transform:skewX(-18deg); animation:dashboard-sweep 12s ease-in-out infinite; }}
+    .dashboard-page .scenario-board > * {{ position:relative; z-index:1; }}
+    .dashboard-page .scenario-chart {{ transition:border-color .2s ease,background .2s ease,box-shadow .2s ease,transform .2s ease; }}
+    .dashboard-page .scenario-chart:hover {{ transform:translateY(-2px); border-color:rgba(84,228,224,.28); background:rgba(17,28,44,.88); box-shadow:0 14px 34px -24px rgba(84,228,224,.3); }}
+    .dashboard-page .scenario-stat {{ animation:dashboard-rise .55s ease-out backwards; }}
+    .dashboard-page .scenario-stat:nth-child(2) {{ animation-delay:.08s; }}
+    .dashboard-page .scenario-stat:nth-child(3) {{ animation-delay:.16s; }}
+    .dashboard-page .scenario-stat:nth-child(4) {{ animation-delay:.24s; }}
+    .dashboard-page .entry-lower > div {{ position:relative; overflow:hidden; }}
+    .dashboard-page .entry-lower > div::before {{ content:""; position:absolute; top:0; left:18px; right:18px; height:1px; background:linear-gradient(90deg,transparent,rgba(84,228,224,.48),transparent); opacity:.55; }}
+    @keyframes dashboard-pulse {{ 50% {{ opacity:.55; box-shadow:0 0 0 6px rgba(183,244,119,.04),0 0 8px rgba(183,244,119,.25); }} }}
+    @keyframes dashboard-orbit {{ to {{ transform:rotate(360deg); }} }}
+    @keyframes dashboard-signal-breathe {{ 50% {{ box-shadow:inset 0 0 76px rgba(84,228,224,.055),0 24px 60px -38px rgba(84,228,224,.42); }} }}
+    @keyframes dashboard-core-pulse {{ 50% {{ box-shadow:0 0 48px rgba(84,228,224,.24),inset 0 0 30px rgba(84,228,224,.15); }} }}
+    @keyframes dashboard-sweep {{ 0%,12% {{ left:-36%; opacity:0; }} 24% {{ opacity:.8; }} 54%,100% {{ left:120%; opacity:0; }} }}
+    @keyframes dashboard-rise {{ from {{ opacity:0; transform:translateY(8px); }} to {{ opacity:1; transform:translateY(0); }} }}
+    @media (max-width:900px) {{ .dashboard-page .scenario-stats {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .dashboard-page .scenario-stat:nth-child(2) {{ border-right:1px solid var(--dash-line); }} .dashboard-page .scenario-stat:nth-child(2n) {{ border-right:1px solid var(--dash-line); }} .dashboard-page .scenario-charts {{ grid-template-columns:1fr; }} }}
+    @media (max-width:720px) {{ .dashboard-page main {{ padding-top:22px; }} .dashboard-page .entry-hero {{ grid-template-columns:1fr; gap:14px; padding-bottom:24px; }} .dashboard-page .entry-intro {{ padding:8px 0 4px; }} .dashboard-page .entry-intro h1 {{ font-size:clamp(36px,9vw,52px); }} .dashboard-page .hero-signal {{ min-height:270px; }} .dashboard-page .scenario-stat:nth-child(2n) {{ border-right:1px solid var(--dash-line); }} }}
+    @media (max-width:480px) {{ .dashboard-page .entry-topline {{ font-size:9px; letter-spacing:.04em; }} .dashboard-page .hero-signal {{ min-height:235px; }} .dashboard-page .hero-signal::before {{ width:220px; height:220px; }} .dashboard-page .hero-signal::after {{ width:176px; height:176px; }} .dashboard-page .signal-orbit {{ width:202px; height:202px; }} .dashboard-page .signal-chip {{ padding:7px 9px; }} .dashboard-page .signal-chip.ingest {{ left:3%; }} .dashboard-page .signal-chip.review {{ right:2%; }} .dashboard-page .signal-chip.export {{ left:5%; }} .dashboard-page .scenario-stats {{ grid-template-columns:1fr 1fr; gap:8px; padding:12px; }} .dashboard-page .scenario-stat {{ padding:13px 12px; }} .dashboard-page .scenario-period {{ font-size:9px; }} .dashboard-page .scenario-chart {{ padding:14px; }} .dashboard-page .entry-lower > div {{ padding:15px; }} }}
+    @media (prefers-reduced-motion:reduce) {{ .dashboard-page .live-mark i,.dashboard-page .hero-signal::after,.dashboard-page .signal-orbit,.dashboard-page .hero-signal,.dashboard-page .signal-core,.dashboard-page .scenario-board::after,.dashboard-page .scenario-stat {{ animation:none; }} .dashboard-page .scenario-stat,.dashboard-page .entry-lower > div,.dashboard-page .scenario-chart,.dashboard-page .signal-chip,.dashboard-page .btn {{ transition:none; }} }}
   .table-wrap {{ overflow-x:auto; border:1px solid var(--line); border-radius:14px; background:#fff; box-shadow:var(--shadow); }}
   table {{ width:100%; border-collapse:collapse; min-width:820px; font-size:14px; }}
   thead th {{ text-align:left; padding:12px 14px; background:var(--green-lite); color:var(--ink); font-weight:700; border-bottom:1px solid var(--line); white-space:nowrap; }}
@@ -335,11 +456,80 @@ BASE_HTML = """<!doctype html>
     .page-loader-mark img {{ width:92px; height:92px; object-fit:contain; border-radius:50%; background:#fff; }}
     @keyframes ledgerly-spin {{ to {{ transform:rotate(360deg); }} }}
     @keyframes ledgerly-progress {{ 0% {{ transform:translateX(-110%); }} 100% {{ transform:translateX(360%); }} }}
+    .app-page:not(.dashboard-page) {{ --green:#54e4e0; --green-2:#54e4e0; --green-3:#54e4e0; --green-lite:rgba(84,228,224,.1); --green-tint:rgba(13,21,34,.78); --ink:#e7f0fa; --ink-2:#bdcad9; --muted:#899bb2; --line:rgba(127,179,211,.16); --line-2:rgba(127,179,211,.24); --bg:#070b13; --card:rgba(13,21,34,.78); --shadow:0 18px 48px -30px rgba(0,0,0,.8),inset 0 1px 0 rgba(255,255,255,.035); color:var(--ink); min-height:100vh; background-color:#070b13; background-image:radial-gradient(ellipse at 12% 0%,rgba(42,172,192,.13),transparent 38%),radial-gradient(ellipse at 92% 8%,rgba(130,92,218,.12),transparent 34%),linear-gradient(180deg,#070b13,#0a101b 58%,#070b13); background-attachment:fixed; }}
+    .app-page:not(.dashboard-page)::before {{ content:""; position:fixed; inset:0; z-index:-1; pointer-events:none; background-image:linear-gradient(rgba(84,228,224,.025) 1px,transparent 1px),linear-gradient(90deg,rgba(84,228,224,.025) 1px,transparent 1px); background-size:42px 42px; mask-image:linear-gradient(to bottom,black,transparent 86%); }}
+    .app-page:not(.dashboard-page)::after {{ opacity:.1; mix-blend-mode:screen; }}
+    .app-page:not(.dashboard-page) .site-header {{ background:rgba(7,11,19,.76); border-color:var(--line); backdrop-filter:blur(18px) saturate(145%); }}
+    .app-page:not(.dashboard-page) .header-inner {{ max-width:1320px; }}
+    .app-page:not(.dashboard-page) .menu-toggle {{ color:#54e4e0; background:rgba(13,21,34,.78); border-color:var(--line); transition:border-color .2s ease,box-shadow .2s ease; }}
+    .app-page:not(.dashboard-page) .menu-toggle:hover {{ border-color:rgba(84,228,224,.45); box-shadow:0 0 22px rgba(84,228,224,.1); }}
+    .app-page:not(.dashboard-page) .brand,.app-page:not(.dashboard-page) h1,.app-page:not(.dashboard-page) h2,.app-page:not(.dashboard-page) h3 {{ color:var(--ink); }}
+    .app-page:not(.dashboard-page) .brand img {{ filter:brightness(1.35) saturate(1.15) drop-shadow(0 0 8px rgba(84,228,224,.18)); }}
+    .app-page:not(.dashboard-page) .brand .name {{ font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; letter-spacing:-.04em; }}
+    .app-page:not(.dashboard-page) .brand .tag {{ color:var(--muted); border-color:var(--line); }}
+    .app-page:not(.dashboard-page) .app-sidebar {{ background:rgba(11,17,28,.94); border-color:var(--line); backdrop-filter:blur(18px); }}
+    .app-page:not(.dashboard-page) .side-nav a {{ color:var(--muted); transition:color .18s ease,background .18s ease; }}
+    .app-page:not(.dashboard-page) .side-nav a:hover,.app-page:not(.dashboard-page) .side-nav a[aria-current="page"] {{ color:#54e4e0; background:rgba(84,228,224,.09); }}
+    .app-page:not(.dashboard-page) .sidebar-credit {{ color:var(--muted); border-color:var(--line); }}
+    .app-page:not(.dashboard-page) main {{ max-width:1200px; padding-top:38px; }}
+    .app-page:not(.dashboard-page) h1,.app-page:not(.dashboard-page) h2,.app-page:not(.dashboard-page) h3 {{ font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
+    .app-page:not(.dashboard-page) main > h1 {{ font-size:clamp(34px,5vw,52px); line-height:1.04; letter-spacing:-.05em; }}
+    .app-page:not(.dashboard-page) .lead {{ color:#aab8ca; }}
+    .app-page:not(.dashboard-page) .muted,.app-page:not(.dashboard-page) .subtle {{ color:var(--muted); }}
+    .app-page:not(.dashboard-page) a {{ color:#54e4e0; }}
+    .app-page:not(.dashboard-page) .card,.app-page:not(.dashboard-page) .kpi,.app-page:not(.dashboard-page) .chart-panel,.app-page:not(.dashboard-page) .empty-analysis,.app-page:not(.dashboard-page) .notice,.app-page:not(.dashboard-page) .transaction-disclosure summary {{ color:var(--ink); background:rgba(13,21,34,.72); border:1px solid var(--line); border-radius:14px; box-shadow:var(--shadow); backdrop-filter:blur(18px) saturate(135%); }}
+    .app-page:not(.dashboard-page) .card,.app-page:not(.dashboard-page) .empty-analysis {{ position:relative; overflow:hidden; }}
+    .app-page:not(.dashboard-page) .card::before,.app-page:not(.dashboard-page) .empty-analysis::before {{ content:""; position:absolute; top:0; left:8%; right:8%; height:1px; background:linear-gradient(90deg,transparent,rgba(84,228,224,.42),transparent); }}
+    .app-page:not(.dashboard-page) .kpi {{ transition:transform .2s ease,border-color .2s ease,box-shadow .2s ease; }}
+    .app-page:not(.dashboard-page) .kpi:hover {{ transform:translateY(-3px); border-color:rgba(84,228,224,.32); box-shadow:0 20px 46px -26px rgba(84,228,224,.18),inset 0 1px 0 rgba(255,255,255,.05); }}
+    .app-page:not(.dashboard-page) .kpi .k-label {{ color:var(--muted); letter-spacing:.1em; }}
+    .app-page:not(.dashboard-page) .kpi .k-value {{ color:#54e4e0; }}
+    .app-page:not(.dashboard-page) .analysis-kpis .kpi {{ border-radius:14px; box-shadow:var(--shadow); }}
+    .app-page:not(.dashboard-page) .analysis-meta {{ color:var(--muted); }}
+    .app-page:not(.dashboard-page) .chart-panel {{ border-radius:14px; transition:transform .2s ease,border-color .2s ease,box-shadow .2s ease; }}
+    .app-page:not(.dashboard-page) .chart-panel:hover {{ transform:translateY(-2px); border-color:rgba(84,228,224,.28); box-shadow:0 20px 46px -30px rgba(84,228,224,.2),inset 0 1px 0 rgba(255,255,255,.04); }}
+    .app-page:not(.dashboard-page) .chart-panel h2 {{ color:var(--ink); }}
+    .app-page:not(.dashboard-page) .chart-caption,.app-page:not(.dashboard-page) .chart-legend {{ color:var(--muted); }}
+    .app-page:not(.dashboard-page) .chart-controls label {{ color:#bdcad9; background:rgba(255,255,255,.025); border-color:var(--line); border-radius:8px; }}
+    .app-page:not(.dashboard-page) .chart-controls input {{ accent-color:#54e4e0; }}
+    .app-page:not(.dashboard-page) .empty-analysis {{ border-style:solid; }}
+    .app-page:not(.dashboard-page) .btn {{ color:#071318; background:linear-gradient(135deg,#83f2dd,#58d5d9); border:1px solid rgba(125,244,229,.48); box-shadow:0 8px 26px -12px rgba(84,228,224,.48); transition:transform .18s ease,filter .18s ease,box-shadow .18s ease; }}
+    .app-page:not(.dashboard-page) .btn:hover {{ transform:translateY(-2px); filter:brightness(1.08); box-shadow:0 12px 30px -12px rgba(84,228,224,.62); }}
+    .app-page:not(.dashboard-page) .btn.secondary {{ color:var(--ink); background:rgba(17,28,44,.78); border-color:var(--line); box-shadow:none; }}
+    .app-page:not(.dashboard-page) .btn.secondary:hover {{ color:#54e4e0; border-color:rgba(84,228,224,.4); }}
+    .app-page:not(.dashboard-page) .drop {{ color:var(--ink); border:1px dashed rgba(84,228,224,.48); border-radius:16px; background:radial-gradient(ellipse at 50% 0%,rgba(84,228,224,.09),transparent 68%),rgba(7,12,20,.46); transition:background .2s ease,border-color .2s ease,box-shadow .2s ease,transform .2s ease; }}
+    .app-page:not(.dashboard-page) .drop:hover,.app-page:not(.dashboard-page) .drop.dragover {{ transform:translateY(-2px); border-color:#54e4e0; background:radial-gradient(ellipse at 50% 0%,rgba(84,228,224,.16),transparent 68%),rgba(7,12,20,.68); box-shadow:0 0 36px rgba(84,228,224,.09),inset 0 0 24px rgba(84,228,224,.035); }}
+    .app-page:not(.dashboard-page) .drop strong {{ color:#8ef0e5; }}
+    .app-page:not(.dashboard-page) .drop .hint,.app-page:not(.dashboard-page) #filename {{ color:var(--muted); }}
+    .app-page:not(.dashboard-page) .table-wrap {{ background:rgba(13,21,34,.78); border-color:var(--line); box-shadow:var(--shadow); backdrop-filter:blur(16px); }}
+    .app-page:not(.dashboard-page) thead th {{ color:#bdcad9; background:rgba(84,228,224,.08); border-color:var(--line); }}
+    .app-page:not(.dashboard-page) tbody td {{ color:#d5e0eb; border-color:rgba(127,179,211,.1); }}
+    .app-page:not(.dashboard-page) tbody tr:hover td {{ background:rgba(84,228,224,.045); }}
+    .app-page:not(.dashboard-page) input,.app-page:not(.dashboard-page) select {{ color:var(--ink); background:rgba(7,12,20,.72); border-color:var(--line-2); }}
+    .app-page:not(.dashboard-page) input:focus,.app-page:not(.dashboard-page) select:focus {{ outline:2px solid rgba(84,228,224,.45); outline-offset:1px; border-color:#54e4e0; }}
+    .app-page:not(.dashboard-page) .notice {{ color:#bdcad9; }}
+    .app-page:not(.dashboard-page) .transaction-disclosure summary {{ transition:border-color .2s ease,background .2s ease; }}
+    .app-page:not(.dashboard-page) .transaction-disclosure summary:hover {{ border-color:rgba(84,228,224,.36); background:rgba(17,28,44,.88); }}
+    .app-page:not(.dashboard-page) .transaction-disclosure .section-title {{ color:var(--ink); font-family:ui-sans-serif,system-ui,sans-serif; }}
+    .app-page:not(.dashboard-page) .disclosure-action {{ color:#54e4e0; }}
+    .app-page:not(.dashboard-page) .stage-list li {{ border-color:var(--line); color:var(--muted); }}
+    .app-page:not(.dashboard-page) .stage-list li.is-current {{ border-color:#54e4e0; color:#54e4e0; }}
+    .app-page:not(.dashboard-page) .stage-list li.is-done {{ border-color:#b7f477; color:#bdcad9; }}
+    .app-page:not(.dashboard-page) .processing-mark::before {{ border-color:var(--line); border-top-color:#54e4e0; border-right-color:#ae8aff; }}
+    .app-page:not(.dashboard-page) .processing-mark img,.app-page:not(.dashboard-page) .page-loader-mark img {{ background:rgba(13,21,34,.9); }}
+    .app-page:not(.dashboard-page) .processing-progress,.app-page:not(.dashboard-page) .stage-meter,.app-page:not(.dashboard-page) .stage-meter::-webkit-progress-bar {{ background:rgba(84,228,224,.1); }}
+    .app-page:not(.dashboard-page) .processing-progress::after,.app-page:not(.dashboard-page) .stage-meter::-webkit-progress-value,.app-page:not(.dashboard-page) .stage-meter::-moz-progress-bar {{ background:linear-gradient(90deg,#54e4e0,#ae8aff); }}
+    .app-page:not(.dashboard-page) .page-loader {{ color:var(--ink); background:rgba(7,11,19,.94); backdrop-filter:blur(16px); }}
+    .app-page:not(.dashboard-page) .page-loader-inner {{ color:#bdcad9; }}
+    .app-page:not(.dashboard-page) .page-loader-mark::before {{ border-color:var(--line); border-top-color:#54e4e0; border-right-color:#ae8aff; }}
+    .app-page:not(.dashboard-page) :focus-visible {{ outline-color:#54e4e0; }}
+    @media (max-width:720px) {{ .app-page:not(.dashboard-page) main {{ padding-top:24px; }} .app-page:not(.dashboard-page) .analysis-kpis {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .app-page:not(.dashboard-page) .stage-list {{ grid-template-columns:repeat(3,minmax(0,1fr)); }} }}
+    @media (prefers-reduced-motion:reduce) {{ .app-page:not(.dashboard-page) *, .app-page:not(.dashboard-page) *::before, .app-page:not(.dashboard-page) *::after {{ scroll-behavior:auto !important; animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; }} }}
     @media (max-width:720px) {{ .app-sidebar {{ top:60px; width:min(280px,84vw); }} main {{ padding:24px 16px 56px; }} .header-inner {{ padding:9px 14px; }} .brand .tag {{ display:none; }} .table-wrap {{ overflow-x:auto; }} table {{ min-width:760px; }} .analysis-head {{ align-items:flex-start; flex-direction:column; }} .analysis-kpis {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .analysis-layout,.visualization-grid {{ grid-template-columns:1fr; }} .visualization-grid .wide {{ grid-column:auto; }} .entry-intro {{ padding:8px 0 20px; }} .entry-intro h1 {{ font-size:36px; }} .entry-topline {{ align-items:flex-start; flex-direction:column; }} .scenario-top {{ align-items:flex-start; flex-direction:column; }} .scenario-stats {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .scenario-stat:nth-child(2) {{ border-right:0; }} .scenario-stat:nth-child(-n+2) {{ border-bottom:1px solid var(--line); }} .scenario-charts {{ grid-template-columns:1fr; }} .scenario-chart + .scenario-chart {{ border-left:0; border-top:1px solid var(--line); }} .scenario-footer {{ align-items:flex-start; flex-direction:column; }} .entry-lower {{ grid-template-columns:1fr; gap:16px; }} }}
-    @media print {{ .no-print {{ display:none !important; }} body {{ background:#fff; }} .card, .table-wrap, .transaction-disclosure summary {{ box-shadow:none; }} .transaction-disclosure:not([open]) > form {{ display:block !important; }} }}
+    @media print {{ .no-print {{ display:none !important; }} body {{ background:#fff; }} .app-page:not(.dashboard-page) {{ min-height:0; color:#12211a; background:#fff; }} .app-page:not(.dashboard-page)::before,.app-page:not(.dashboard-page)::after {{ display:none; }} .app-page:not(.dashboard-page) .card,.app-page:not(.dashboard-page) .kpi,.app-page:not(.dashboard-page) .chart-panel,.app-page:not(.dashboard-page) .empty-analysis,.app-page:not(.dashboard-page) .notice,.app-page:not(.dashboard-page) .transaction-disclosure summary,.app-page:not(.dashboard-page) .table-wrap {{ color:#12211a; background:#fff; backdrop-filter:none; }} .card, .table-wrap, .transaction-disclosure summary {{ box-shadow:none; }} .transaction-disclosure:not([open]) > form {{ display:block !important; }} }}
 </style>
 </head>
-<body>
+<body class="{body_class}">
 <div class="page-loader" id="page-loader" role="status" aria-live="polite" aria-label="Loading Ledgerly">
     <div class="page-loader-inner">
         <div class="page-loader-mark" aria-hidden="true"><img src="https://res.cloudinary.com/zjd5apys/image/upload/v1792469995/ChatGPT_Image_Oct_20_2026_07_19_30_AM.jpg" alt=""></div>
@@ -441,7 +631,8 @@ def page(title: str, body: str) -> HTMLResponse:
         "dev_active": 'aria-current="page"' if active == "dev_active" else "",
         "help_active": 'aria-current="page"' if active == "help_active" else "",
     }
-    return HTMLResponse(BASE_HTML.format(title=title, body=body, logo=LOGO_URL, **navigation_state))
+    body_class = "app-page dashboard-page" if title == "Dashboard" else "app-page"
+    return HTMLResponse(BASE_HTML.format(title=title, body=body, logo=LOGO_URL, body_class=body_class, **navigation_state))
 
 
 def _latest_completed_job():
@@ -453,7 +644,7 @@ def _latest_completed_job():
     return None, None
 
 
-def _render_line_chart(months, series, chart_label):
+def _render_line_chart(months, series, chart_label, theme='light'):
     width, height = 760, 300
     left, right, top, bottom = 68, 18, 18, 48
     plot_width = width - left - right
@@ -470,18 +661,25 @@ def _render_line_chart(months, series, chart_label):
         maximum = maximum + 1 if maximum >= 0 else 0
         minimum = min(0, minimum)
     span = maximum - minimum or 1
+    dark = theme == 'dark'
+    grid_color = '#243448' if dark else '#e5ece8'
+    label_color = '#8497ad' if dark else '#66766e'
+    point_fill = '#111c2c' if dark else '#fff'
     x_at = lambda index: left + (plot_width / max(1, len(months) - 1)) * index
     y_at = lambda value: top + (maximum - float(value)) / span * plot_height
     parts = [f'<svg class="chart-svg" viewBox="0 0 {width} {height}" role="img" aria-label="{html.escape(chart_label)}">']
     for tick in range(5):
         value = maximum - span * tick / 4
         y = top + plot_height * tick / 4
-        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{width-right}" y2="{y:.1f}" stroke="#e5ece8"/>')
-        parts.append(f'<text x="{left-9}" y="{y+4:.1f}" text-anchor="end" fill="#66766e" font-size="11">{html.escape(_money(Decimal(str(value))))}</text>')
+        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{width-right}" y2="{y:.1f}" stroke="{grid_color}"/>')
+        parts.append(f'<text x="{left-9}" y="{y+4:.1f}" text-anchor="end" fill="{label_color}" font-size="11">{html.escape(_money(Decimal(str(value))))}</text>')
     for index, month in enumerate(months):
         x = x_at(index)
-        parts.append(f'<text x="{x:.1f}" y="{height-17}" text-anchor="middle" fill="#66766e" font-size="11">{html.escape(month["month"])}</text>')
-    for label, field, color in series:
+        parts.append(f'<text x="{x:.1f}" y="{height-17}" text-anchor="middle" fill="{label_color}" font-size="11">{html.escape(month["month"])}</text>')
+    baseline = max(top, min(top + plot_height, y_at(0)))
+    group_width = min(34, plot_width / max(1, len(months)) * .62)
+    bar_width = group_width / max(1, len(series))
+    for series_index, (label, field, color) in enumerate(series):
         series_key = 'credits' if field == 'total_credits' or label.lower() in {'credits', 'money in'} else 'debits' if field == 'total_debits' or label.lower() in {'debits', 'money out'} else re.sub(r'[^a-z0-9]+', '-', label.lower()).strip('-')
         points = [
             (x_at(index), y_at(month[field]))
@@ -490,28 +688,59 @@ def _render_line_chart(months, series, chart_label):
         ]
         if not points:
             continue
-        path_data = ' '.join(('M' if index == 0 else 'L') + f' {x:.1f} {y:.1f}' for index, (x, y) in enumerate(points))
         parts.append(f'<g class="chart-series" data-series="{html.escape(series_key)}">')
-        parts.append(f'<path d="{path_data}" fill="none" stroke="{color}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>')
+        for index, month in enumerate(months):
+            value = month.get(field)
+            if value is None:
+                continue
+            x = x_at(index) - group_width / 2 + series_index * bar_width
+            y = y_at(value)
+            parts.append(
+                f'<rect class="chart-bar" x="{x:.1f}" y="{min(y, baseline):.1f}" '
+                f'width="{max(1, bar_width - 2):.1f}" height="{max(1, abs(baseline - y)):.1f}" '
+                f'rx="3" fill="{color}" opacity=".18"/>'
+            )
+        path_commands = [f'M {points[0][0]:.1f} {points[0][1]:.1f}']
+        for index in range(len(points) - 1):
+            x1, y1 = points[index]
+            x2, y2 = points[index + 1]
+            x0, y0 = points[index - 1] if index else points[index]
+            x3, y3 = points[index + 2] if index + 2 < len(points) else points[index + 1]
+            control1 = (x1 + (x2 - x0) / 6, y1 + (y2 - y0) / 6)
+            control2 = (x2 - (x3 - x1) / 6, y2 - (y3 - y1) / 6)
+            path_commands.append(
+                f'C {control1[0]:.1f} {control1[1]:.1f} {control2[0]:.1f} {control2[1]:.1f} {x2:.1f} {y2:.1f}'
+            )
+        path_data = ' '.join(path_commands)
+        parts.append(f'<path d="{path_data}" fill="none" stroke="{color}" stroke-width="3.25" stroke-linecap="round" stroke-linejoin="round"/>')
         for x, y in points:
-            parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#fff" stroke="{color}" stroke-width="2.5"/>')
+            parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.5" fill="{point_fill}" stroke="{color}" stroke-width="2" stroke-linecap="round"/>')
         parts.append('</g>')
     parts.append('</svg>')
     return ''.join(parts)
 
 
-def _render_pie_chart(values, chart_label, center_label='', value_format='money'):
-    colors = ['#176b50', '#df8b3b', '#4d8d96', '#c45d47', '#809c55', '#496a91', '#b69a48']
+def _render_pie_chart(values, chart_label, center_label='', value_format='money', theme='light'):
+    dark = theme == 'dark'
+    colors = (
+        ['#54e4e0', '#ae8aff', '#b7f477', '#ff8b9e', '#79aaff', '#ffd166', '#72e0aa']
+        if dark else
+        ['#176b50', '#df8b3b', '#4d8d96', '#c45d47', '#809c55', '#496a91', '#b69a48']
+    )
+    ring_color = '#243448' if dark else '#e5ece8'
+    label_color = '#aab8ca' if dark else '#66766e'
+    center_color = '#0f1927' if dark else '#fff'
+    center_text_color = '#e7f0fa' if dark else '#12211a'
     total = sum((Decimal(str(value)) for _, value in values if value is not None), Decimal('0'))
     cx = cy = 112
     radius = 82
     parts = [f'<svg class="chart-svg" viewBox="0 0 224 224" role="img" aria-label="{html.escape(chart_label)}">']
     if total <= 0:
-        parts.append(f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="none" stroke="#e5ece8" stroke-width="28"/>')
-        parts.append(f'<text x="{cx}" y="{cy+4}" text-anchor="middle" fill="#66766e" font-size="13">No activity</text>')
+        parts.append(f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="none" stroke="{ring_color}" stroke-width="28"/>')
+        parts.append(f'<text x="{cx}" y="{cy+4}" text-anchor="middle" fill="{label_color}" font-size="13">No activity</text>')
     else:
         angle = -90.0
-        for index, (label, value) in enumerate(values):
+        for index, (_, value) in enumerate(values):
             amount = Decimal(str(value or 0))
             if amount <= 0:
                 continue
@@ -528,9 +757,9 @@ def _render_pie_chart(values, chart_label, center_label='', value_format='money'
             large_arc = 1 if portion > 0.5 else 0
             parts.append(f'<path d="M {cx} {cy} L {start_x:.2f} {start_y:.2f} A {radius} {radius} 0 {large_arc} 1 {end_x:.2f} {end_y:.2f} Z" fill="{colors[index % len(colors)]}"/>')
             angle = end_angle
-        parts.append(f'<circle cx="{cx}" cy="{cy}" r="48" fill="#fff"/>')
-        parts.append(f'<text x="{cx}" y="{cy-2}" text-anchor="middle" fill="#12211a" font-size="14" font-weight="700">{html.escape(center_label or _money(total))}</text>')
-        parts.append(f'<text x="{cx}" y="{cy+17}" text-anchor="middle" fill="#66766e" font-size="10">TOTAL</text>')
+        parts.append(f'<circle cx="{cx}" cy="{cy}" r="48" fill="{center_color}"/>')
+        parts.append(f'<text x="{cx}" y="{cy-2}" text-anchor="middle" fill="{center_text_color}" font-size="14" font-weight="700">{html.escape(center_label or _money(total))}</text>')
+        parts.append(f'<text x="{cx}" y="{cy+17}" text-anchor="middle" fill="{label_color}" font-size="10">TOTAL</text>')
     parts.append('</svg>')
     legend = '<div class="chart-legend">' + ''.join(
         f'<span><i class="legend-swatch" style="background:{colors[index % len(colors)]}"></i>{html.escape(label)} <b>{format(value, ",.0f") if value_format == "count" else _money(value)}</b> <span class="subtle">{(Decimal(str(value or 0)) * 100 / total if total else Decimal("0")):.1f}%</span></span>'
@@ -542,8 +771,8 @@ def _render_pie_chart(values, chart_label, center_label='', value_format='money'
 def _line_series_controls(credits_label='Credits', debits_label='Debits'):
     return (
         '<div class="chart-controls" role="group" aria-label="Toggle cash-flow lines">'
-        f'<label><input type="checkbox" data-series-toggle="credits" checked><i class="legend-swatch" style="background:#176b50"></i>{html.escape(credits_label)}</label>'
-        f'<label><input type="checkbox" data-series-toggle="debits" checked><i class="legend-swatch" style="background:#df8b3b"></i>{html.escape(debits_label)}</label>'
+        f'<label><input type="checkbox" data-series-toggle="credits" checked><i class="legend-swatch" style="background:#54e4e0"></i>{html.escape(credits_label)}</label>'
+        f'<label><input type="checkbox" data-series-toggle="debits" checked><i class="legend-swatch" style="background:#ae8aff"></i>{html.escape(debits_label)}</label>'
         '</div>'
     )
 
@@ -586,9 +815,9 @@ def analysis_page():
     warning_count = sum(issue.get('severity') == 'warning' for issue in job['issues'])
     blocking_count = sum(issue.get('severity') == 'blocking' for issue in job['issues'])
     month_cells = _monthly_table(months, limit=6)
-    line = _render_line_chart(months, [('Credits', 'total_credits', '#176b50'), ('Debits', 'total_debits', '#df8b3b')], 'Monthly credits and debits')
-    flow_pie = _render_pie_chart([('Credits', total_credits), ('Debits', total_debits)], 'Credit and debit composition')
-    quality_pie = _render_pie_chart([('Clean rows', Decimal(clean_count)), ('Warnings', Decimal(warning_count)), ('Blocking', Decimal(blocking_count))], 'Transaction validation outcomes', f'{len(transactions):,}', value_format='count')
+    line = _render_line_chart(months, [('Credits', 'total_credits', '#54e4e0'), ('Debits', 'total_debits', '#ae8aff')], 'Monthly credits and debits', theme='dark')
+    flow_pie = _render_pie_chart([('Credits', total_credits), ('Debits', total_debits)], 'Credit and debit composition', theme='dark')
+    quality_pie = _render_pie_chart([('Clean rows', Decimal(clean_count)), ('Warnings', Decimal(warning_count)), ('Blocking', Decimal(blocking_count))], 'Transaction validation outcomes', f'{len(transactions):,}', value_format='count', theme='dark')
     return page("Analysis", f"""
       <div class="analysis-head">
         <div><h1>Analysis</h1><p class="lead">Cash flow and statement health, plotted from your latest upload.</p></div>
@@ -601,7 +830,7 @@ def analysis_page():
         <div class="kpi"><div class="k-label">Net movement</div><div class="k-value">{_money(net)}</div><div class="k-sub">Credits less debits</div></div>
       </section>
       <section class="analysis-layout" aria-label="Cash flow and validation charts">
-        <article class="chart-panel"><h2>Monthly cash flow</h2><p class="chart-caption">Credits and debits by statement month</p>{_line_series_controls()}{line}<div class="chart-legend"><span><i class="legend-swatch" style="background:#176b50"></i>Credits</span><span><i class="legend-swatch" style="background:#df8b3b"></i>Debits</span></div></article>
+        <article class="chart-panel"><h2>Monthly cash flow</h2><p class="chart-caption">Credits and debits by statement month</p>{_line_series_controls()}{line}<div class="chart-legend"><span><i class="legend-swatch" style="background:#54e4e0"></i>Credits</span><span><i class="legend-swatch" style="background:#ae8aff"></i>Debits</span></div></article>
         <div class="analysis-side">
           <article class="chart-panel"><h2>Money movement</h2><p class="chart-caption">Share of total credits and debits</p>{flow_pie}</article>
           <article class="chart-panel"><h2>Statement quality</h2><p class="chart-caption">Rows by validation status</p>{quality_pie}</article>
@@ -627,48 +856,61 @@ def landing():
         net_movement = total_credits - total_debits
         cash_flow_chart = _render_line_chart(
                 simulated_months,
-                [('Credits', 'total_credits', '#176b50'), ('Debits', 'total_debits', '#df8b3b')],
+                [('Credits', 'total_credits', '#54e4e0'), ('Debits', 'total_debits', '#ae8aff')],
                 'Simulated monthly credits and debits',
+                theme='dark',
         )
         balance_chart = _render_line_chart(
                 simulated_months,
-                [('Closing balance', 'closing_balance', '#496a91')],
+                [('Closing balance', 'closing_balance', '#b7f477')],
                 'Simulated monthly closing balance',
+                theme='dark',
         )
         movement_chart = _render_pie_chart(
                 [('Credits', total_credits), ('Debits', total_debits)],
                 'Simulated credit and debit composition',
+                theme='dark',
         )
-        scenario_table = _monthly_table(simulated_months)
         return page("Dashboard", f"""
             <div class="entry-shell">
                 <div class="entry-topline">
                     <span class="live-mark"><i></i> Ledgerly statement intelligence</span>
-                    <span>PDF and spreadsheet statements · private processing · editable results</span>
+                    <span>Private processing · editable results · files auto-expire</span>
                 </div>
-                <section class="entry-intro">
-                    <h1>Make every statement<br>tell a clearer story.</h1>
-                    <p class="lead">Turn bank statements into reviewed transactions, monthly cash-flow visuals, and a clean Excel report. Start with a file or explore the simulated dashboard below.</p>
-                    <div class="entry-actions">
-                        <a class="btn" href="/upload">Upload a statement</a>
-                        <a class="btn secondary" href="/analysis">Open analysis</a>
-                        <span class="entry-note">No account setup required · PDF / XLSX / CSV</span>
+                <div class="entry-hero">
+                    <section class="entry-intro">
+                        <h1>Turn statements into<br><span>clearer decisions.</span></h1>
+                        <p class="lead">See where money moves. Ledgerly turns bank statements into reviewed transactions, cash-flow insights, and an Excel report your finance team can trust.</p>
+                        <div class="entry-actions">
+                            <a class="btn" href="/upload">Upload a statement <span aria-hidden="true">→</span></a>
+                            <a class="btn secondary" href="/analysis">Explore analysis</a>
+                            <span class="entry-note">PDF · XLSX · CSV &nbsp; / &nbsp; NO ACCOUNT NEEDED</span>
+                        </div>
+                    </section>
+                    <div class="hero-signal" role="img" aria-label="Illustration of a statement passing through Ledgerly's private review process to an editable Excel report.">
+                        <div class="signal-orbit" aria-hidden="true"></div>
+                        <div class="signal-core" aria-hidden="true">
+                            <svg viewBox="0 0 32 32"><path d="M9 4.5h9l6 6V27.5H9z"/><path d="M18 4.5v6h6M13 16h7M13 20h7M13 24h4"/></svg>
+                        </div>
+                        <div class="signal-chip ingest" aria-hidden="true"><span>INPUT</span><strong>PDF · XLSX · CSV</strong></div>
+                        <div class="signal-chip review" aria-hidden="true"><span>REVIEW</span><strong>Balance checks</strong></div>
+                        <div class="signal-chip export" aria-hidden="true"><span>OUTPUT</span><strong>Editable Excel</strong></div>
                     </div>
-                </section>
+                </div>
 
                 <section class="scenario-board" aria-label="Illustrative financial dashboard simulation">
                     <div class="scenario-top">
-                        <div class="scenario-title"><span>Cash-flow overview</span><span class="scenario-tag">Illustrative simulation</span></div>
-                        <span class="scenario-period">JAN — JUN 2026 · SAMPLE SCENARIO</span>
+                        <div class="scenario-title"><span>Cash-flow overview</span><span class="scenario-tag">Illustrative preview</span></div>
+                        <span class="scenario-period">SAMPLE SCENARIO &nbsp; / &nbsp; JAN — JUN 2026</span>
                     </div>
                     <div class="scenario-stats">
-                        <div class="scenario-stat"><span>Money in</span><strong>{_money(total_credits)}</strong><small>Simulated six-month total</small></div>
-                        <div class="scenario-stat"><span>Money out</span><strong>{_money(total_debits)}</strong><small>Simulated six-month total</small></div>
-                        <div class="scenario-stat"><span>Net movement</span><strong>{_money(net_movement)}</strong><small>Credits less debits</small></div>
-                        <div class="scenario-stat"><span>Transactions</span><strong>1,284</strong><small>Illustrative sample volume</small></div>
+                        <div class="scenario-stat"><div class="scenario-stat-top"><span>Money in</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l6-6 4 3 8-8M15 6h6v6"/></svg></div><strong>{_money(total_credits)}</strong><small>Simulated six-month total</small></div>
+                        <div class="scenario-stat"><div class="scenario-stat-top"><span>Money out</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l6 6 4-3 8 8M15 18h6v-6"/></svg></div><strong>{_money(total_debits)}</strong><small>Simulated six-month total</small></div>
+                        <div class="scenario-stat"><div class="scenario-stat-top"><span>Net movement</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17h5l3-10 3 10h5"/></svg></div><strong>{_money(net_movement)}</strong><small>Credits less debits</small></div>
+                        <div class="scenario-stat"><div class="scenario-stat-top"><span>Transactions</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10M7 8h10M7 12h6M5 3h14v18H5z"/></svg></div><strong>1,284</strong><small>Illustrative sample volume</small></div>
                     </div>
                     <div class="scenario-charts">
-                        <article class="scenario-chart"><h2>Monthly cash flow</h2><p>Incoming and outgoing amounts, side by side</p>{_line_series_controls('Money in', 'Money out')}{cash_flow_chart}<div class="chart-legend"><span><i class="legend-swatch" style="background:#176b50"></i>Money in</span><span><i class="legend-swatch" style="background:#df8b3b"></i>Money out</span></div></article>
+                        <article class="scenario-chart"><h2>Monthly cash flow</h2><p>Incoming and outgoing amounts, side by side</p>{_line_series_controls('Money in', 'Money out')}{cash_flow_chart}<div class="chart-legend"><span><i class="legend-swatch" style="background:#54e4e0"></i>Money in</span><span><i class="legend-swatch" style="background:#ae8aff"></i>Money out</span></div></article>
                         <article class="scenario-chart"><h2>Movement mix</h2><p>Simulated statement activity</p>{movement_chart}</article>
                         <article class="scenario-chart"><h2>Balance trajectory</h2><p>Illustrative month-end balances</p>{balance_chart}</article>
                         <article class="scenario-chart"><h2>What this view surfaces</h2><div class="flow-step"><b>01</b><span>Monthly inflow is ahead of outflow</span></div><div class="flow-step"><b>02</b><span>Closing balances trend upward</span></div><div class="flow-step"><b>03</b><span>Every figure can be traced to rows</span></div></article>
@@ -707,14 +949,14 @@ def _job_visualizations(job_id, job):
     months = job['months']
     total_credits = sum((txn['credit'] or Decimal('0') for txn in transactions), Decimal('0'))
     total_debits = sum((txn['debit'] or Decimal('0') for txn in transactions), Decimal('0'))
-    closing_line = _render_line_chart(months, [('Closing balance', 'closing_balance', '#496a91')], 'Monthly closing balances')
-    flow_line = _render_line_chart(months, [('Credits', 'total_credits', '#176b50'), ('Debits', 'total_debits', '#df8b3b')], 'Monthly credits and debits')
-    flow_pie = _render_pie_chart([('Credits', total_credits), ('Debits', total_debits)], 'Credit and debit composition')
-    month_pie = _render_pie_chart([(month['month'], month['total_credits'] + month['total_debits']) for month in months], 'Transaction value by month')
+    closing_line = _render_line_chart(months, [('Closing balance', 'closing_balance', '#b7f477')], 'Monthly closing balances', theme='dark')
+    flow_line = _render_line_chart(months, [('Credits', 'total_credits', '#54e4e0'), ('Debits', 'total_debits', '#ae8aff')], 'Monthly credits and debits', theme='dark')
+    flow_pie = _render_pie_chart([('Credits', total_credits), ('Debits', total_debits)], 'Credit and debit composition', theme='dark')
+    month_pie = _render_pie_chart([(month['month'], month['total_credits'] + month['total_debits']) for month in months], 'Transaction value by month', theme='dark')
     return page("Visualizations", f"""
       <div class="analysis-head"><div><h1>Visualizations</h1><p class="lead">Automatic analysis for {len(transactions):,} transactions across {len(months)} months.</p></div><div class="analysis-meta">STATEMENT {html.escape(job_id[:8].upper())}<div class="btn-row"><a class="btn secondary" href="/results/{job_id}">Review statement</a><a class="btn" href="/upload">New statement</a></div></div></div>
       <section class="visualization-grid" aria-label="Statement charts">
-        <article class="chart-panel"><h2>Cash flow by month</h2><p class="chart-caption">Credits compared with debits</p>{_line_series_controls()}{flow_line}<div class="chart-legend"><span><i class="legend-swatch" style="background:#176b50"></i>Credits</span><span><i class="legend-swatch" style="background:#df8b3b"></i>Debits</span></div></article>
+        <article class="chart-panel"><h2>Cash flow by month</h2><p class="chart-caption">Credits compared with debits</p>{_line_series_controls()}{flow_line}<div class="chart-legend"><span><i class="legend-swatch" style="background:#54e4e0"></i>Credits</span><span><i class="legend-swatch" style="background:#ae8aff"></i>Debits</span></div></article>
         <article class="chart-panel"><h2>Credit / debit mix</h2><p class="chart-caption">Total movement in the statement</p>{flow_pie}</article>
         <article class="chart-panel"><h2>Closing balance trend</h2><p class="chart-caption">Latest available balance in each month</p>{closing_line}</article>
         <article class="chart-panel"><h2>Monthly activity share</h2><p class="chart-caption">Credits plus debits by month</p>{month_pie}</article>
@@ -1125,7 +1367,15 @@ def download(job_id: str):
     path = os.path.join(workdir, "report.xlsx") if workdir else None
     if not path or not os.path.exists(path):
         return page("Expired", """<h1>Report expired</h1><p class="lead">The report is only kept for 15 minutes. Please upload again.</p><a class="btn" href="/upload">Upload again</a>""")
-    return FileResponse(path, filename="ledgerly_report.xlsx", media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Cache-Control": "no-store"})
+    filename = _report_download_filename(job.get('original_filename', 'statement'))
+    return FileResponse(path, filename=filename, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Cache-Control": "no-store"})
+
+
+def _report_download_filename(original_filename):
+    source_name = os.path.basename(str(original_filename or '').replace('\\', '/'))
+    source_stem = os.path.splitext(source_name)[0]
+    safe_stem = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', '_', source_stem).strip(' ._')
+    return f'{safe_stem or "statement"}report.xlsx'
 
 
 @app.post("/api/jobs")
@@ -1146,6 +1396,7 @@ async def create_job(file: UploadFile, background_tasks: BackgroundTasks):
         'status': 'processing', 'stage': 'uploaded', 'progress': 0,
         'message': 'Upload complete. Waiting to extract the statement.',
         'transactions': [], 'issues': [], 'months': [],
+        'original_filename': os.path.basename(file.filename.replace('\\', '/')),
     }
     src_path = os.path.join(workdir, f'input{file_ext}')
     with open(src_path, 'wb') as fh:
@@ -1199,8 +1450,14 @@ async def review_job(job_id: str, payload: dict):
     months = _aggregate_monthly_summary(cleaned)
     workdir = _workdirs.get(job_id)
     if workdir:
-        _build_workbook(cleaned, months, issues, os.path.join(workdir, 'report.xlsx'))
-    _jobs[job_id] = {'status': 'complete', 'transactions': cleaned, 'issues': issues, 'months': months}
+        _build_workbook(cleaned, months, issues, os.path.join(workdir, 'report.xlsx'), job.get('original_filename', 'statement'))
+    _jobs[job_id] = {
+        **job,
+        'status': 'complete',
+        'transactions': cleaned,
+        'issues': issues,
+        'months': months,
+    }
     return {'status': 'ok', 'saved': len(cleaned), 'results_url': f'/results/{job_id}'}
 
 
@@ -1302,12 +1559,12 @@ def _parse_statement_row(parts):
             continue
         amt = _clean_numeric_token(value)
         if amt is not None:
-            num_positions.append((idx, amt, value))
+            num_positions.append((idx, amt))
             continue
         norm = value.lower().replace('.', '').replace('-', '').replace('_', '')
         if norm not in {'in', 'out', 'credit', 'debit', 'cr', 'dr', 'balance', 'bal', 'closing', 'closingbalance', 'runningbalance', 'amount', 'amt'}:
             description_bits.append(value)
-    for idx, amt, raw in num_positions:
+    for idx, amt in num_positions:
         prev = row[idx - 1].lower() if idx > 0 else ''
         nxt = row[idx + 1].lower() if idx + 1 < len(row) else ''
         prev_clean = prev.replace('.', '').replace('-', '').replace('_', '')
@@ -1325,7 +1582,7 @@ def _parse_statement_row(parts):
             debit = abs(amt)
             continue
     if credit is None and debit is None and balance is None and num_positions:
-        nums = [amt for _, amt, _ in num_positions]
+        nums = [amt for _, amt in num_positions]
         if len(nums) >= 3:
             credit, debit, balance = nums[0], nums[1], nums[2]
         elif len(nums) == 2:
@@ -1491,7 +1748,7 @@ def _correct_directions_from_balances(txns):
         txn['debit'] = abs(amount) if delta < 0 else None
 
 
-def _extract_pdf_rows(pdf_path: str, job_id: str, progress_callback=None) -> list:
+def _extract_pdf_rows(pdf_path: str, progress_callback=None) -> list:
     txns = []
     with pdfplumber.open(pdf_path) as pdf:
         page_words = []
@@ -1887,66 +2144,202 @@ def _aggregate_monthly_summary(txns: list) -> list:
     return months
 
 
-def _build_workbook(txns, months, issues, out_path):
+def _build_workbook(txns, months, issues, out_path, source_filename='statement'):
     wb = Workbook()
-    hdr_font = Font(bold=True, color='FFFFFF')
-    hdr_fill = PatternFill('solid', fgColor='1F7A4D')
-
-    def add_header(ws, cols):
-        ws.append(cols)
-        for cell in ws[1]:
-            cell.font = hdr_font
-            cell.fill = hdr_fill
-        ws.freeze_panes = 'A2'
+    navy = '102235'
+    teal = '167F83'
+    cyan = '27B9B0'
+    pale_cyan = 'E5F5F4'
+    pale_blue = 'F1F5F9'
+    pale_violet = 'F0ECFA'
+    white = 'FFFFFF'
+    muted = '607286'
+    border = Side(style='thin', color='DCE5EC')
+    money_format = '#,##0.00;[Red](#,##0.00);0.00'
+    def style_sheet(ws, widths, print_title_rows):
+        title_row = int(print_title_rows.split(':')[0])
+        ws.freeze_panes = f'A{title_row + 1}'
+        ws.sheet_view.showGridLines = False
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.orientation = 'landscape'
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.page_margins.left = 0.25
+        ws.page_margins.right = 0.25
+        ws.page_margins.top = 0.5
+        ws.page_margins.bottom = 0.5
+        ws.print_title_rows = print_title_rows
+        for column, width in widths.items():
+            ws.column_dimensions[column].width = width
+    def style_table_header(ws, row_number):
+        for cell in ws[row_number]:
+            cell.fill = PatternFill('solid', fgColor=navy)
+            cell.font = Font(name='Aptos', size=10, bold=True, color=white)
+            cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+            cell.border = Border(bottom=Side(style='medium', color=cyan))
+        ws.row_dimensions[row_number].height = 30
 
     ws = wb.active
     ws.title = 'Monthly Results'
-    add_header(ws, ['Month', 'Total Credits', 'Total Debits', 'Highest CR', 'Lowest CR', 'Highest DR', 'Lowest DR', 'Avg CR range', 'Avg DR range', 'Closing Balance'])
+    ws.merge_cells('A1:J1')
+    ws['A1'] = 'LEDGERLY  |  STATEMENT REPORT'
+    ws['A1'].font = Font(name='Aptos Display', size=20, bold=True, color=white)
+    ws['A1'].fill = PatternFill('solid', fgColor=navy)
+    ws['A1'].alignment = Alignment(vertical='center')
+    ws.row_dimensions[1].height = 38
+    ws.merge_cells('A2:J2')
+    ws['A2'] = f'Source file: {os.path.basename(str(source_filename or "statement"))}   •   Generated {datetime.now():%d %b %Y}'
+    ws['A2'].font = Font(name='Aptos', size=10, italic=True, color=muted)
+    ws['A2'].alignment = Alignment(vertical='center')
+    ws.row_dimensions[2].height = 24
+    ws.merge_cells('A4:J4')
+    ws['A4'] = 'STATEMENT OVERVIEW'
+    ws['A4'].font = Font(name='Aptos', size=11, bold=True, color=white)
+    ws['A4'].fill = PatternFill('solid', fgColor=teal)
+    ws['A4'].alignment = Alignment(vertical='center')
+    ws.row_dimensions[4].height = 23
+
+    total_credits = sum((txn.get('credit') or Decimal('0') for txn in txns), Decimal('0'))
+    total_debits = sum((txn.get('debit') or Decimal('0') for txn in txns), Decimal('0'))
+    blocking_count = sum(issue.get('severity') == 'blocking' for issue in issues)
+    warning_count = sum(issue.get('severity') == 'warning' for issue in issues)
+    overview = [
+        ('TRANSACTIONS', len(txns), 'count'),
+        ('TOTAL CREDITS', total_credits, 'money'),
+        ('TOTAL DEBITS', total_debits, 'money'),
+        ('NET MOVEMENT', total_credits - total_debits, 'money'),
+        ('VALIDATION FLAGS', len(issues), 'count'),
+    ]
+    for index, (label, value, value_type) in enumerate(overview):
+        start_col = index * 2 + 1
+        end_col = start_col + 1
+        ws.merge_cells(start_row=5, start_column=start_col, end_row=5, end_column=end_col)
+        ws.merge_cells(start_row=6, start_column=start_col, end_row=6, end_column=end_col)
+        label_cell = ws.cell(5, start_col, label)
+        label_cell.font = Font(name='Aptos', size=9, bold=True, color=muted)
+        label_cell.fill = PatternFill('solid', fgColor=pale_blue)
+        label_cell.alignment = Alignment(horizontal='center', vertical='center')
+        value_cell = ws.cell(6, start_col, value)
+        value_cell.font = Font(name='Aptos Display', size=15, bold=True, color=teal if index < 4 else '7659A6')
+        value_cell.fill = PatternFill('solid', fgColor=pale_cyan if index < 4 else pale_violet)
+        value_cell.alignment = Alignment(horizontal='center', vertical='center')
+        if value_type == 'money':
+            value_cell.number_format = money_format
+    ws.row_dimensions[5].height = 21
+    ws.row_dimensions[6].height = 32
+    ws.merge_cells('A7:J7')
+    ws['A7'] = f'Validation: {warning_count} warning(s)  •  {blocking_count} blocking issue(s)'
+    ws['A7'].font = Font(name='Aptos', size=10, color=muted)
+    ws['A7'].alignment = Alignment(vertical='center')
+    ws.row_dimensions[7].height = 22
+    ws.merge_cells('A9:J9')
+    ws['A9'] = 'MONTHLY SUMMARY'
+    ws['A9'].font = Font(name='Aptos', size=11, bold=True, color=white)
+    ws['A9'].fill = PatternFill('solid', fgColor=teal)
+    ws['A9'].alignment = Alignment(vertical='center')
+    ws.row_dimensions[9].height = 23
+    monthly_header_row = 10
+    for column, heading in enumerate(
+        ['Month', 'Total Credits', 'Total Debits', 'Highest Credit', 'Lowest Credit', 'Highest Debit', 'Lowest Debit', 'Avg. Credit Range', 'Avg. Debit Range', 'Closing Balance'],
+        start=1,
+    ):
+        ws.cell(monthly_header_row, column, heading)
+    style_table_header(ws, monthly_header_row)
     for m in months:
         ws.append([
             m['month'],
-            str(m['total_credits']),
-            str(m['total_debits']),
-            str(m['highest_credit']) if m['highest_credit'] is not None else None,
-            str(m['lowest_credit']) if m['lowest_credit'] is not None else None,
-            str(m['highest_debit']) if m['highest_debit'] is not None else None,
-            str(m['lowest_debit']) if m['lowest_debit'] is not None else None,
-            str(m['average_highest_and_lowest_credit']) if m['average_highest_and_lowest_credit'] is not None else None,
-            str(m['average_highest_and_lowest_debit']) if m['average_highest_and_lowest_debit'] is not None else None,
-            str(m['closing_balance']) if m['closing_balance'] is not None else None,
+            m['total_credits'],
+            m['total_debits'],
+            m['highest_credit'],
+            m['lowest_credit'],
+            m['highest_debit'],
+            m['lowest_debit'],
+            m['average_highest_and_lowest_credit'],
+            m['average_highest_and_lowest_debit'],
+            m['closing_balance'],
         ])
+    monthly_last_row = ws.max_row
+    if months:
+        ws.auto_filter.ref = f'A{monthly_header_row}:J{monthly_last_row}'
+        for row in range(monthly_header_row + 1, monthly_last_row + 1):
+            for cell in ws[row]:
+                cell.border = Border(bottom=border)
+                if cell.column > 1:
+                    cell.number_format = money_format
+                if row % 2:
+                    cell.fill = PatternFill('solid', fgColor=pale_blue)
+        total_row = monthly_last_row + 1
+        ws.cell(total_row, 1, 'ALL MONTHS')
+        ws.cell(total_row, 2, total_credits)
+        ws.cell(total_row, 3, total_debits)
+        if months[-1].get('closing_balance') is not None:
+            ws.cell(total_row, 10, months[-1]['closing_balance'])
+        for cell in ws[total_row]:
+            cell.fill = PatternFill('solid', fgColor=pale_cyan)
+            cell.font = Font(name='Aptos', bold=True, color=navy)
+            cell.border = Border(top=Side(style='medium', color=teal))
+            if cell.column > 1:
+                cell.number_format = money_format
+        ws.print_area = f'A1:J{total_row}'
+    else:
+        ws.print_area = f'A1:J{monthly_last_row}'
+    style_sheet(ws, {'A': 15, 'B': 17, 'C': 17, 'D': 17, 'E': 17, 'F': 17, 'G': 17, 'H': 19, 'I': 19, 'J': 18}, f'{monthly_header_row}:{monthly_header_row}')
 
     ws = wb.create_sheet('Extracted Transactions')
-    add_header(ws, ['Date', 'Description', 'Credit', 'Debit', 'Balance', 'Source', 'Value Date', 'Reference', 'Currency', 'Transaction Type', 'Branch'])
+    transaction_headers = ['Date', 'Description', 'Credit', 'Debit', 'Balance', 'Source', 'Value Date', 'Reference', 'Currency', 'Transaction Type', 'Branch']
+    ws.append(transaction_headers)
+    style_table_header(ws, 1)
     for t in txns:
         ws.append([
             t['txn_date'], t['description'],
-            str(t['credit']) if t['credit'] is not None else '0.00',
-            str(t['debit']) if t['debit'] is not None else '0.00',
-            str(t['balance']) if t['balance'] is not None else None,
+            t['credit'] if t['credit'] is not None else Decimal('0.00'),
+            t['debit'] if t['debit'] is not None else Decimal('0.00'),
+            t['balance'],
             t.get('source_row', ''),
             t.get('value_date'), t.get('reference', ''), t.get('currency', ''),
             t.get('transaction_type', ''), t.get('branch', ''),
         ])
+    if txns:
+        ws.auto_filter.ref = f'A1:K{ws.max_row}'
+        for row in range(2, ws.max_row + 1):
+            for cell in ws[row]:
+                cell.border = Border(bottom=border)
+                if row % 2 == 0:
+                    cell.fill = PatternFill('solid', fgColor=pale_blue)
+            for column in (3, 4, 5):
+                ws.cell(row, column).number_format = money_format
+            ws.cell(row, 2).alignment = Alignment(vertical='top', wrap_text=True)
+    style_sheet(ws, {'A': 14, 'B': 42, 'C': 16, 'D': 16, 'E': 16, 'F': 13, 'G': 14, 'H': 20, 'I': 12, 'J': 20, 'K': 18}, '1:1')
+    ws.print_area = f'A1:K{max(1, ws.max_row)}'
 
     ws = wb.create_sheet('Validation')
-    add_header(ws, ['Severity', 'Rule', 'Message', 'Source Row'])
+    ws.append(['Severity', 'Rule', 'Message', 'Source Row'])
+    style_table_header(ws, 1)
     for issue in issues:
         ws.append([issue['severity'], issue['rule_id'], issue['message'], issue.get('source_row', '')])
     if not issues:
         ws.append(['INFO', 'NO_ISSUES', 'No issues detected.', ''])
+    ws.auto_filter.ref = f'A1:D{ws.max_row}'
+    for row in range(2, ws.max_row + 1):
+        severity = str(ws.cell(row, 1).value).lower()
+        row_fill = 'FDECEC' if severity == 'blocking' else 'FFF4DF' if severity == 'warning' else pale_cyan
+        for cell in ws[row]:
+            cell.fill = PatternFill('solid', fgColor=row_fill)
+            cell.alignment = Alignment(vertical='top', wrap_text=True)
+    style_sheet(ws, {'A': 16, 'B': 30, 'C': 90, 'D': 18}, '1:1')
+    ws.print_area = f'A1:D{ws.max_row}'
 
     wb.save(out_path)
 
 
 def _process(job_id: str, file_path: str, workdir: str):
     current_stage = 'extracting'
+    original_filename = _jobs.get(job_id, {}).get('original_filename', 'statement')
     try:
         _set_job_progress(job_id, current_stage, 2, 'Starting statement extraction…')
         if file_path.lower().endswith('.pdf'):
             txns = _extract_pdf_rows(
                 file_path,
-                job_id,
                 lambda stage, progress, message: _set_job_progress(job_id, stage, progress, message),
             )
         else:
@@ -1960,11 +2353,12 @@ def _process(job_id: str, file_path: str, workdir: str):
         months = _aggregate_monthly_summary(txns)
         current_stage = 'building_report'
         _set_job_progress(job_id, current_stage, 97, 'Building the Excel report…')
-        _build_workbook(txns, months, issues, os.path.join(workdir, 'report.xlsx'))
+        _build_workbook(txns, months, issues, os.path.join(workdir, 'report.xlsx'), original_filename)
         _jobs[job_id] = {
             'status': 'complete', 'stage': 'complete', 'progress': 100,
             'message': 'Processing complete.',
             'transactions': txns, 'issues': issues, 'months': months,
+            'original_filename': original_filename,
         }
     except Exception as exc:
         logger.exception("Statement processing failed for job %s", job_id)
@@ -1980,6 +2374,7 @@ def _process(job_id: str, file_path: str, workdir: str):
             'issues': [{'rule_id': 'PROCESSING_ERROR', 'severity': 'blocking', 'message': error_message, 'source_row': 'system'}],
             'months': [],
             'error': error_message,
+            'original_filename': original_filename,
         }
     finally:
         try:
