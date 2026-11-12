@@ -3,6 +3,7 @@ Ledgerly — statement processing and reporting backend.
 """
 
 import html
+import io
 import logging
 import os
 import re
@@ -15,9 +16,10 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 import pdfplumber
+import pikepdf
 from cachetools import TTLCache
-from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
@@ -30,8 +32,35 @@ LOGO_URL = (
 
 app = FastAPI(title="Ledgerly")
 logger = logging.getLogger("ledgerly.processing")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    log_handler = logging.StreamHandler()
+    log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(log_handler)
+logger.propagate = False
 _jobs: TTLCache = TTLCache(maxsize=1000, ttl=JOB_TTL_SECONDS)
 _workdirs: dict[str, str] = {}
+
+
+class PasswordRequired(Exception):
+    pass
+
+
+class InvalidPassword(Exception):
+    pass
+
+
+def decrypt_pdf(pdf_bytes: bytes, password: str | None = None) -> bytes:
+    try:
+        with pikepdf.open(io.BytesIO(pdf_bytes), password=password or '') as pdf:
+            output = io.BytesIO()
+            pdf.save(output)
+            return output.getvalue()
+    except pikepdf.PasswordError as exc:
+        if not password:
+            raise PasswordRequired('This document requires a password.') from exc
+        raise InvalidPassword('Incorrect PDF password.') from exc
+
 
 _HEADER_ALIASES = {
     'transaction_date': (
@@ -74,6 +103,11 @@ def _normalize_header(value):
     return ''.join(char for char in str(value).lower() if char.isalnum())
 
 
+def _normalize_pdf_header(value):
+    value = re.sub(r'(.)\1', r'\1', str(value))
+    return _normalize_header(value)
+
+
 _CANONICAL_HEADERS = {
     _normalize_header(alias): canonical
     for canonical, aliases in _HEADER_ALIASES.items()
@@ -87,7 +121,7 @@ def _header_fields(words):
     for width in range(max_width, 0, -1):
         for start in range(len(words) - width + 1):
             label = ' '.join(word['text'] for word in words[start:start + width])
-            canonical = _CANONICAL_HEADERS.get(_normalize_header(label))
+            canonical = _CANONICAL_HEADERS.get(_normalize_pdf_header(label))
             if canonical and (canonical not in fields or canonical == 'balance'):
                 fields[canonical] = (
                     words[start]['x0'] + words[start + width - 1]['x1']
@@ -127,7 +161,11 @@ def _find_pdf_column_headers(page_words):
             if not header_rows or header_rows[0][0]['top'] > 500:
                 continue
             band = [word for row in header_rows for word in row]
-            labels = [(word['text'].lower().rstrip(':'), (word['x0'] + word['x1']) / 2, word['top']) for word in band]
+            labels = [
+                (re.sub(r'(.)\1', r'\1', word['text']).lower().rstrip(':'),
+                 (word['x0'] + word['x1']) / 2, word['top'])
+                for word in band
+            ]
             fields = {}
             on_word = next((item for item in labels if item[0] == 'on'), None)
             clearing_word = next((item for item in labels if item[0] == 'clearing'), None)
@@ -986,6 +1024,7 @@ def help_page():
         return page("Help", """
             <h1>Help</h1>
             <p class="lead">Upload a statement, review the extracted transactions, then use the monthly table or Excel export.</p>
+            <div class="notice">If a PDF is password-protected, Ledgerly will ask for its password before processing.</div>
             <h2>Using a report</h2>
             <div class="notice">Expand “Editable extracted transactions” to review or correct rows. The unused credit or debit side displays as 0.00. Save edits to recalculate the monthly totals and validation.</div>
             <h2>When extraction needs review</h2>
@@ -1015,6 +1054,18 @@ def upload_page():
                 <progress id="upload-progress" class="stage-meter" max="100" value="0" hidden></progress>
         <div id="error" class="err" role="alert"></div>
       </form>
+      <dialog id="password-dialog" aria-labelledby="password-title">
+        <form id="password-form">
+          <h2 id="password-title">Password-protected PDF</h2>
+          <p id="password-message">Enter the document password to continue.</p>
+          <label for="document-password">Password</label>
+          <input id="document-password" type="password" autocomplete="off" required>
+          <div class="btn-row">
+            <button type="button" class="btn secondary" id="password-cancel">Cancel</button>
+            <button type="submit" class="btn">Continue</button>
+          </div>
+        </form>
+      </dialog>
       <script>
         const drop = document.getElementById('drop');
         const input = document.getElementById('file-input');
@@ -1023,6 +1074,33 @@ def upload_page():
         const fname = document.getElementById('filename');
         const uploadStatus = document.getElementById('upload-status');
         const uploadProgress = document.getElementById('upload-progress');
+        const passwordDialog = document.getElementById('password-dialog');
+        const passwordForm = document.getElementById('password-form');
+        const passwordInput = document.getElementById('document-password');
+        const passwordMessage = document.getElementById('password-message');
+        function askForPassword(message) {
+          passwordMessage.textContent = message;
+          passwordInput.value = '';
+          return new Promise(resolve => {
+            const onSubmit = event => {
+              event.preventDefault();
+              if (!passwordInput.value) { passwordInput.focus(); return; }
+              passwordDialog.close('submit');
+            };
+            const onClose = () => {
+              passwordForm.removeEventListener('submit', onSubmit);
+              passwordDialog.removeEventListener('close', onClose);
+              const password = passwordDialog.returnValue === 'submit' ? passwordInput.value : null;
+              passwordInput.value = '';
+              resolve(password);
+            };
+            passwordForm.addEventListener('submit', onSubmit);
+            passwordDialog.addEventListener('close', onClose);
+            passwordDialog.showModal();
+            passwordInput.focus();
+          });
+        }
+        document.getElementById('password-cancel').addEventListener('click', () => passwordDialog.close('cancel'));
         const openPicker = (event) => {
           if (event) event.preventDefault();
           input.click();
@@ -1052,10 +1130,14 @@ def upload_page():
                     uploadProgress.hidden = false;
                     uploadProgress.value = 0;
                     uploadStatus.textContent = 'Uploading file…';
-          const fd = new FormData(); fd.append('file', f);
-                    const xhr = new XMLHttpRequest();
-                    xhr.open('POST', '/api/jobs');
-                    xhr.upload.addEventListener('progress', event => {
+                    sendUpload(f, null);
+        });
+        function sendUpload(file, password) {
+                    const fd = new FormData(); fd.append('file', file);
+                    if (password !== null) fd.append('password', password);
+                              const xhr = new XMLHttpRequest();
+                              xhr.open('POST', '/api/jobs');
+                              xhr.upload.addEventListener('progress', event => {
                         if (!event.lengthComputable) return;
                         const percent = Math.round(event.loaded * 100 / event.total);
                         uploadProgress.value = percent;
@@ -1065,8 +1147,24 @@ def upload_page():
                         let j = {};
                         try { j = JSON.parse(xhr.responseText); } catch { j = { detail: 'Upload failed.' }; }
                         if (xhr.status < 200 || xhr.status >= 300) {
+                            const detail = j.detail || {};
+                            if (detail.code === 'password_required' || detail.code === 'invalid_password') {
+                                const message = detail.code === 'invalid_password'
+                                  ? 'That password did not work. Please try again.'
+                                  : 'This PDF is password-protected. Enter its password to continue.';
+                                askForPassword(message).then(password => {
+                                    if (password === null) {
+                                        window.hidePageLoader();
+                                        uploadStatus.textContent = 'Upload cancelled.';
+                                        btn.disabled = false; btn.textContent = 'Upload & process';
+                                        return;
+                                    }
+                                    sendUpload(file, password);
+                                });
+                                return;
+                            }
                             window.hidePageLoader();
-                            err.textContent = j.detail || 'Upload failed.';
+                            err.textContent = typeof j.detail === 'string' ? j.detail : 'Upload failed.';
                             uploadStatus.textContent = 'Upload failed.';
                             btn.disabled = false; btn.textContent = 'Upload & process';
                             return;
@@ -1082,7 +1180,7 @@ def upload_page():
                         btn.disabled = false; btn.textContent = 'Upload & process';
                     });
                     xhr.send(fd);
-        });
+        }
       </script>
     """)
 
@@ -1379,7 +1477,11 @@ def _report_download_filename(original_filename):
 
 
 @app.post("/api/jobs")
-async def create_job(file: UploadFile, background_tasks: BackgroundTasks):
+async def create_job(
+    file: UploadFile,
+    background_tasks: BackgroundTasks,
+    password: str | None = Form(default=None),
+):
     _cleanup_expired_workdirs()
     if not file.filename:
         raise HTTPException(400, "Missing file.")
@@ -1389,6 +1491,27 @@ async def create_job(file: UploadFile, background_tasks: BackgroundTasks):
     contents = await file.read()
     if len(contents) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, 'File too large (max 20 MB).')
+    if file_ext == '.pdf':
+        try:
+            contents = decrypt_pdf(contents, password)
+            with pdfplumber.open(io.BytesIO(contents)):
+                pass
+        except PasswordRequired as exc:
+            raise HTTPException(401, detail={
+                'code': 'password_required',
+                'message': str(exc),
+            }) from exc
+        except InvalidPassword as exc:
+            raise HTTPException(401, detail={
+                'code': 'invalid_password',
+                'message': str(exc),
+            }) from exc
+        except Exception as exc:
+            logger.exception(
+                "Unable to validate uploaded PDF: filename=%s",
+                os.path.basename(file.filename),
+            )
+            raise HTTPException(400, 'Could not read this PDF. Please check that it is a valid PDF file.') from exc
     job_id = uuid.uuid4().hex
     workdir = tempfile.mkdtemp(prefix=f'ledgerly_{job_id}_')
     _workdirs[job_id] = workdir
@@ -1479,6 +1602,12 @@ def _normalize_txn_date(value):
         return datetime.strptime(value.title(), '%d-%b-%Y').strftime('%Y-%m-%d')
     if re.match(r'^\d{1,2}-[A-Za-z]{3}-\d{2}$', value):
         return datetime.strptime(value.title(), '%d-%b-%y').strftime('%Y-%m-%d')
+    if re.match(r'^\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}$', value):
+        for date_format in ('%d %b %Y', '%d %B %Y'):
+            try:
+                return datetime.strptime(value.title(), date_format).strftime('%Y-%m-%d')
+            except ValueError:
+                continue
     return value
 
 
@@ -1624,7 +1753,6 @@ def _extract_wrapped_pdf_page(words, headers, page_number):
     if not starts:
         return []
     starts.sort(key=lambda word: word['top'])
-    ordered_words = sorted(words, key=lambda word: (word['top'], word['x0']))
     amount_columns = {
         name: headers[name]
         for name in ('credit', 'debit', 'balance')
@@ -1632,6 +1760,7 @@ def _extract_wrapped_pdf_page(words, headers, page_number):
     }
     if len(amount_columns) != 3:
         return []
+    ordered_words = sorted(words, key=lambda word: (word['top'], word['x0']))
     results = []
     top_positions = [word['top'] for word in ordered_words]
 
@@ -1672,12 +1801,26 @@ def _extract_wrapped_pdf_page(words, headers, page_number):
         group_start = bisect_left(top_positions, max(0, top - 2))
         group_end = bisect_left(top_positions, bottom - 2)
         group = ordered_words[group_start:group_end]
+        footer_tops = {
+            row[0]['top']
+            for row in _pdf_word_rows(group)
+            if re.search(
+                r'\b(?:disclaimer|balance at period|computer generated statement|total)\b|'
+                r'\bpage\s+\d+\s+of\s+\d+\b',
+                ' '.join(word['text'] for word in row),
+                re.IGNORECASE,
+            )
+        }
+        group = [word for word in group if word['top'] not in footer_tops]
         values = {name: [] for name in amount_columns}
         description_parts = []
         reference_parts = []
         for word in group:
             center = (word['x0'] + word['x1']) / 2
-            if abs(center - transaction_date_x) < 22 or abs(center - value_date_x) < 18:
+            if (
+                transaction_date_x is not None and abs(center - transaction_date_x) < 22
+                or value_date_x is not None and abs(center - value_date_x) < 18
+            ):
                 continue
             if 'reference' in headers and abs(center - headers['reference']) < 35:
                 reference_parts.append(word['text'])
@@ -1715,6 +1858,196 @@ def _extract_wrapped_pdf_page(words, headers, page_number):
             'value_date': value_date,
             'description': ' '.join(description_parts).strip(),
             'reference': ' '.join(reference_parts).strip(),
+            'currency': '',
+            'transaction_type': '',
+            'branch': '',
+            'credit': parsed_values['credit'],
+            'debit': parsed_values['debit'],
+            'balance': parsed_values['balance'],
+            'source_row': f'p{page_number}',
+        })
+    return results
+
+
+def _pdf_row_date(words, column_x):
+    month_names = {
+        'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+        'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
+    }
+    near_words = [
+        word for word in words
+        if abs((word['x0'] + word['x1']) / 2 - column_x) <= 180
+    ]
+    full_dates = [
+        word for word in near_words
+        if re.fullmatch(
+            r'(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}'
+            r'|\d{1,2}[-/][A-Za-z]{3}[-/]\d{2,4}'
+            r'|\d{4}-\d{2}-\d{2})',
+            word['text'],
+        )
+    ]
+    if full_dates:
+        word = min(full_dates, key=lambda item: abs((item['x0'] + item['x1']) / 2 - column_x))
+        return _normalize_txn_date(word['text'])
+
+    ordered = sorted(near_words, key=lambda word: word['x0'])
+    date_parts = []
+    for day_index, day in enumerate(ordered):
+        if not re.fullmatch(r'\d{1,2}', day['text']) or not 1 <= int(day['text']) <= 31:
+            continue
+        for month_index in range(day_index + 1, len(ordered)):
+            month = ordered[month_index]
+            if month['text'].upper() not in month_names:
+                continue
+            for year in ordered[month_index + 1:]:
+                if not re.fullmatch(r'20\d{2}', year['text']):
+                    continue
+                span = year['x1'] - day['x0']
+                if span > 300:
+                    continue
+                date_text = f"{day['text']} {month['text']} {year['text']}"
+                date_parts.append((
+                    abs(sum((word['x0'] + word['x1']) / 2 for word in (day, month, year)) / 3 - column_x),
+                    date_text,
+                ))
+    if date_parts:
+        _, date_text = min(date_parts)
+        return _normalize_txn_date(date_text)
+
+    fragments = [
+        word['text'] for word in near_words
+        if re.fullmatch(r'\d{1,2}-[A-Za-z]{3}-', word['text'])
+    ]
+    return fragments[0] if fragments else None
+
+
+def _has_split_pdf_date(words, column_x):
+    month_names = {
+        'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+        'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
+    }
+    for row in _pdf_word_rows(words):
+        near_words = [
+            word for word in row
+            if abs((word['x0'] + word['x1']) / 2 - column_x) <= 180
+        ]
+        has_day = any(
+            re.fullmatch(r'\d{1,2}', word['text']) and 1 <= int(word['text']) <= 31
+            for word in near_words
+        )
+        has_month = any(word['text'].upper() in month_names for word in near_words)
+        has_year = any(re.fullmatch(r'20\d{2}', word['text']) for word in near_words)
+        if has_day and has_month and has_year:
+            return True
+    return False
+
+
+def _extract_split_date_pdf_page(words, headers, page_number, header_top=None):
+    transaction_date_x = headers.get('transaction_date')
+    value_date_x = headers.get('value_date')
+    if transaction_date_x is None or value_date_x is None:
+        return []
+    amount_columns = {
+        name: headers[name]
+        for name in ('credit', 'debit', 'balance')
+        if name in headers
+    }
+    if len(amount_columns) != 3:
+        return []
+
+    ordered_words = sorted(words, key=lambda word: (word['top'], word['x0']))
+    rows = _pdf_word_rows(ordered_words)
+    starts = []
+    for row in rows:
+        if page_number == 1 and header_top is not None and row[0]['top'] <= header_top:
+            continue
+        date = _pdf_row_date(row, transaction_date_x)
+        if date:
+            starts.append((row[0], date))
+    if not starts:
+        return []
+
+    top_positions = [word['top'] for word in ordered_words]
+
+    def date_at(column_x, top, bottom):
+        start_index = bisect_left(top_positions, max(0, top - 2))
+        end_index = bisect_left(top_positions, bottom - 2)
+        parsed_dates = [
+            (_pdf_row_date(row, column_x), row[0]['top'])
+            for row in _pdf_word_rows(ordered_words[start_index:end_index])
+            if row and _pdf_row_date(row, column_x)
+        ]
+        return min(parsed_dates, key=lambda item: abs(item[1] - top))[0] if parsed_dates else None
+
+    month_names = {
+        'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+        'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
+    }
+    column_positions = sorted(amount_columns.values())
+    results = []
+    for index, (start, txn_date) in enumerate(starts):
+        top = start['top']
+        bottom = starts[index + 1][0]['top'] if index + 1 < len(starts) else float('inf')
+        value_date = date_at(value_date_x, top, bottom) or txn_date
+        group_start = bisect_left(top_positions, max(0, top - 2))
+        group_end = bisect_left(top_positions, bottom - 2)
+        group = ordered_words[group_start:group_end]
+        footer_tops = {
+            row[0]['top']
+            for row in _pdf_word_rows(group)
+            if re.search(
+                r'\b(?:disclaimer|balance at period|computer generated statement|total)\b|'
+                r'\bpage\s+\d+\s+of\s+\d+\b',
+                ' '.join(word['text'] for word in row),
+                re.IGNORECASE,
+            )
+        }
+        values = {name: [] for name in amount_columns}
+        description_parts = []
+        for word in group:
+            if word['top'] in footer_tops:
+                continue
+            center = (word['x0'] + word['x1']) / 2
+            if (
+                re.fullmatch(r'\d{1,2}|20\d{2}', word['text'])
+                or word['text'].upper() in month_names
+            ) and (
+                abs(center - transaction_date_x) <= 180
+                or abs(center - value_date_x) <= 180
+            ):
+                continue
+            amount = _clean_numeric_token(word['text'])
+            if amount is not None and center >= min(column_positions) - 25:
+                field = min(amount_columns, key=lambda name: abs(center - amount_columns[name]))
+                field_index = column_positions.index(amount_columns[field])
+                neighbors = []
+                if field_index:
+                    neighbors.append(column_positions[field_index] - column_positions[field_index - 1])
+                if field_index + 1 < len(column_positions):
+                    neighbors.append(column_positions[field_index + 1] - column_positions[field_index])
+                tolerance = max(45, min(350, min(neighbors) * 0.6)) if neighbors else 45
+                if abs(center - amount_columns[field]) <= tolerance:
+                    if amount < 0 and field == 'credit':
+                        field = 'debit'
+                    values[field].append((word['top'], word['text']))
+            elif center < min(column_positions) - 25:
+                description_parts.append(word['text'])
+
+        parsed_values = {name: None for name in amount_columns}
+        for name, tokens in values.items():
+            if tokens:
+                parsed_values[name] = _clean_numeric_token(sorted(tokens)[0][1])
+                if name in {'credit', 'debit'} and parsed_values[name] is not None:
+                    parsed_values[name] = abs(parsed_values[name])
+                if name in {'credit', 'debit'} and parsed_values[name] == 0:
+                    parsed_values[name] = None
+
+        results.append({
+            'txn_date': txn_date,
+            'value_date': value_date,
+            'description': ' '.join(description_parts).strip(),
+            'reference': '',
             'currency': '',
             'transaction_type': '',
             'branch': '',
@@ -1767,7 +2100,15 @@ def _extract_pdf_rows(pdf_path: str, progress_callback=None) -> list:
             for pno, words in enumerate(page_words, start=1):
                 if column_header_top < 180 and pno == 1:
                     continue
-                page_rows = _extract_wrapped_pdf_page(words, column_headers, pno)
+                if _has_split_pdf_date(words, column_headers['transaction_date']):
+                    page_rows = _extract_split_date_pdf_page(
+                        words,
+                        column_headers,
+                        pno,
+                        column_header_top,
+                    )
+                else:
+                    page_rows = _extract_wrapped_pdf_page(words, column_headers, pno)
                 wrapped_rows.extend(
                     row for row in page_rows
                     if row.get('credit') is not None or row.get('debit') is not None
@@ -2067,17 +2408,22 @@ def _validate(txns: list) -> list:
         (i, txn) for i, txn in enumerate(txns)
         if len(str(txn.get('txn_date', '')).strip()) >= 10
     ]
+    dates = [str(txn.get('txn_date', '')) for _, txn in dated_txns]
+    ascending_statement = all(left <= right for left, right in zip(dates, dates[1:]))
     descending_statement = (
-        len(dated_txns) > 1
-        and str(dated_txns[0][1].get('txn_date', '')) > str(dated_txns[-1][1].get('txn_date', ''))
+        len(dates) > 1
+        and all(left >= right for left, right in zip(dates, dates[1:]))
     )
-    ordered_txns = sorted(
-        enumerate(txns),
-        key=lambda pair: (
-            str(pair[1].get('txn_date', '')),
-            -pair[0] if descending_statement else pair[0],
-        ),
-    )
+    if ascending_statement or descending_statement:
+        ordered_txns = sorted(
+            enumerate(txns),
+            key=lambda pair: (
+                str(pair[1].get('txn_date', '')),
+                -pair[0] if descending_statement else pair[0],
+            ),
+        )
+    else:
+        ordered_txns = list(enumerate(txns))
     for i, t in ordered_txns:
         if t['credit'] is None and t['debit'] is None:
             issues.append({'rule_id': 'MISSING_AMOUNT', 'severity': 'blocking', 'message': 'No credit or debit amount extracted.', 'source_row': t.get('source_row', i)})
@@ -2345,11 +2691,27 @@ def _process(job_id: str, file_path: str, workdir: str):
         else:
             _set_job_progress(job_id, current_stage, 20, 'Reading spreadsheet rows…')
             txns = _extract_excel_rows(file_path)
+        logger.info(
+            "Extracted %d transactions from %s",
+            len(txns),
+            original_filename,
+        )
         if not txns:
             raise ValueError('No transactions could be extracted from this file. Check that it contains readable statement rows.')
         current_stage = 'validating'
         _set_job_progress(job_id, current_stage, 92, f'Validating {len(txns)} extracted transactions…')
         issues = _validate(txns)
+        if issues:
+            issue_counts = defaultdict(int)
+            for issue in issues:
+                issue_counts[issue['rule_id']] += 1
+            logger.warning(
+                "Statement validation found %d issue(s) for %s: counts=%s sample=%s",
+                len(issues),
+                original_filename,
+                dict(issue_counts),
+                [(issue['rule_id'], issue.get('source_row')) for issue in issues[:10]],
+            )
         months = _aggregate_monthly_summary(txns)
         current_stage = 'building_report'
         _set_job_progress(job_id, current_stage, 97, 'Building the Excel report…')
@@ -2361,7 +2723,12 @@ def _process(job_id: str, file_path: str, workdir: str):
             'original_filename': original_filename,
         }
     except Exception as exc:
-        logger.exception("Statement processing failed for job %s", job_id)
+        logger.exception(
+            "Statement processing failed: job_id=%s file=%s stage=%s",
+            job_id,
+            original_filename,
+            current_stage,
+        )
         error_message = f'{type(exc).__name__}: {exc}'
         progress = _jobs.get(job_id, {})
         _jobs[job_id] = {

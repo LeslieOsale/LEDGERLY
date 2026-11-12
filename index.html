@@ -109,6 +109,12 @@
   #filename{margin-top:6px;font-family:var(--font-mono);font-size:13px;
     color:var(--ink-2);word-break:break-all}
   .err{color:var(--red);margin-top:12px;font-size:14px}
+  dialog{max-width:min(420px,calc(100% - 32px));border:1px solid var(--line);border-radius:14px;
+    padding:24px;color:var(--ink);box-shadow:0 18px 60px rgba(16,40,28,.2)}
+  dialog::backdrop{background:rgba(18,33,26,.42)}
+  dialog form{display:grid;gap:12px}
+  dialog h2,dialog p{margin:0}
+  dialog input{width:100%;padding:11px 12px;border:1px solid var(--line-2);border-radius:8px;font:inherit}
   .notice{background:var(--green-tint);border:1px solid var(--line);
     border-radius:10px;padding:12px 14px;font-size:14px;color:var(--ink-2)}
   :focus-visible{outline:3px solid var(--green-3);outline-offset:2px;border-radius:6px}
@@ -192,6 +198,18 @@
       <div id="error" class="err" role="alert"></div>
     </form>
   </section>
+  <dialog id="password-dialog" aria-labelledby="password-title">
+    <form id="password-form">
+      <h2 id="password-title">Password-protected PDF</h2>
+      <p id="password-message">Enter the document password to continue.</p>
+      <label for="document-password">Password</label>
+      <input id="document-password" type="password" autocomplete="off" required>
+      <div class="btn-row">
+        <button type="button" class="btn secondary" id="password-cancel">Cancel</button>
+        <button type="submit" class="btn">Continue</button>
+      </div>
+    </form>
+  </dialog>
 
   <section id="how">
     <h2>How it works</h2>
@@ -233,6 +251,34 @@
   const err = document.getElementById('error');
   const fname = document.getElementById('filename');
   const uploadCta = document.getElementById('upload-cta');
+  const passwordDialog = document.getElementById('password-dialog');
+  const passwordForm = document.getElementById('password-form');
+  const passwordInput = document.getElementById('document-password');
+  const passwordMessage = document.getElementById('password-message');
+
+  function askForPassword(message) {
+    passwordMessage.textContent = message;
+    passwordInput.value = '';
+    return new Promise(resolve => {
+      const onSubmit = event => {
+        event.preventDefault();
+        if (!passwordInput.value) { passwordInput.focus(); return; }
+        passwordDialog.close('submit');
+      };
+      const onClose = () => {
+        passwordForm.removeEventListener('submit', onSubmit);
+        passwordDialog.removeEventListener('close', onClose);
+        const password = passwordDialog.returnValue === 'submit' ? passwordInput.value : null;
+        passwordInput.value = '';
+        resolve(password);
+      };
+      passwordForm.addEventListener('submit', onSubmit);
+      passwordDialog.addEventListener('close', onClose);
+      passwordDialog.showModal();
+      passwordInput.focus();
+    });
+  }
+  document.getElementById('password-cancel').addEventListener('click', () => passwordDialog.close('cancel'));
 
   if (uploadCta) {
     uploadCta.addEventListener('click', (e) => {
@@ -269,15 +315,30 @@
     e.preventDefault();
     const f = input.files[0]; if(!f) return;
     btn.disabled = true; btn.textContent = 'Uploading…';
-    const fd = new FormData(); fd.append('file', f);
     try{
-      const res = await fetch('/api/jobs', { method:'POST', body: fd });
-      if(!res.ok){
+      let password = null;
+      while(true){
+        const fd = new FormData(); fd.append('file', f);
+        if(password !== null) fd.append('password', password);
+        const res = await fetch('/api/jobs', { method:'POST', body: fd });
         const j = await res.json().catch(() => ({ detail:'Upload failed.' }));
-        throw new Error(j.detail || 'Upload failed.');
+        const detail = j.detail || {};
+        if(res.status === 401 && (detail.code === 'password_required' || detail.code === 'invalid_password')){
+          password = await askForPassword(detail.code === 'invalid_password'
+            ? 'That password did not work. Please try again.'
+            : 'This PDF is password-protected. Enter its password to continue.');
+          if(password === null){
+            btn.disabled = false; btn.textContent = 'Upload & process';
+            return;
+          }
+          continue;
+        }
+        if(!res.ok){
+          throw new Error(typeof detail === 'string' ? detail : 'Upload failed.');
+        }
+        window.location.href = j.processing_url;
+        return;
       }
-      const j = await res.json();
-      window.location.href = j.processing_url;
     }catch(ex){
       err.textContent = ex.message;
       btn.disabled = false; btn.textContent = 'Upload & process';
