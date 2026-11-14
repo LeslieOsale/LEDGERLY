@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 from bisect import bisect_left
 from collections import defaultdict
@@ -25,6 +26,8 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 JOB_TTL_SECONDS = 15 * 60
+OCR_RENDER_DPI = 120
+OCR_MAX_PAGE_DIMENSION = 2000
 LOGO_URL = (
     "https://res.cloudinary.com/zjd5apys/image/upload/"
     "f_auto,q_auto,w_200/v1792681812/Ledgerly_Green_Finance_Logo.png"
@@ -53,6 +56,8 @@ class InvalidPassword(Exception):
 def decrypt_pdf(pdf_bytes: bytes, password: str | None = None) -> bytes:
     try:
         with pikepdf.open(io.BytesIO(pdf_bytes), password=password or '') as pdf:
+            if not pdf.is_encrypted:
+                return pdf_bytes
             output = io.BytesIO()
             pdf.save(output)
             return output.getvalue()
@@ -460,6 +465,19 @@ BASE_HTML = """<!doctype html>
   .badge.warning {{ background:var(--amber-bg); color:var(--amber); }}
   .badge.info {{ background:var(--blue-bg); color:var(--blue); }}
   .notice {{ background:var(--green-tint); border:1px solid var(--line); border-radius:12px; padding:12px 14px; color:var(--ink-2); }}
+  dialog {{ width:min(440px,calc(100% - 32px)); max-width:calc(100% - 32px); margin:auto; padding:0; color:var(--ink); border:1px solid rgba(255,255,255,.72); border-radius:20px; background:linear-gradient(145deg,rgba(255,255,255,.88),rgba(231,242,236,.72)); box-shadow:0 28px 80px rgba(8,24,16,.3),inset 0 1px 0 rgba(255,255,255,.78); backdrop-filter:blur(24px) saturate(155%); -webkit-backdrop-filter:blur(24px) saturate(155%); }}
+  dialog[open] {{ animation:modal-appear .2s cubic-bezier(.2,.8,.2,1) both; }}
+  dialog::backdrop {{ background:rgba(9,24,16,.44); backdrop-filter:blur(8px) saturate(115%); }}
+  dialog form {{ display:grid; gap:12px; padding:26px; }}
+  dialog h2 {{ margin:0; font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif; font-size:25px; line-height:1.2; }}
+  dialog p {{ margin:0; color:var(--muted); }}
+  dialog label {{ color:var(--ink-2); font-size:13px; font-weight:700; }}
+  dialog input {{ width:100%; padding:12px 13px; border:1px solid rgba(15,81,50,.18); border-radius:10px; background:rgba(255,255,255,.72); font:inherit; box-shadow:inset 0 1px 2px rgba(16,40,28,.05); }}
+  dialog .btn-row {{ justify-content:flex-end; margin-top:8px; }}
+  @keyframes modal-appear {{ from {{ opacity:0; transform:translateY(8px) scale(.98); }} to {{ opacity:1; transform:translateY(0) scale(1); }} }}
+  @supports not (backdrop-filter:blur(1px)) {{ dialog {{ background:rgba(246,250,247,.98); }} }}
+  @media (max-width:480px) {{ dialog form {{ padding:22px; }} }}
+  @media (prefers-reduced-motion:reduce) {{ dialog[open] {{ animation:none; }} }}
     .transaction-disclosure {{ margin-top:28px; }}
     .transaction-disclosure summary {{ display:flex; align-items:center; justify-content:space-between; gap:16px; padding:14px 16px; border:1px solid var(--line); border-radius:12px; background:#fff; cursor:pointer; list-style:none; box-shadow:var(--shadow); }}
     .transaction-disclosure summary::-webkit-details-marker {{ display:none; }}
@@ -546,6 +564,11 @@ BASE_HTML = """<!doctype html>
     .app-page:not(.dashboard-page) input,.app-page:not(.dashboard-page) select {{ color:var(--ink); background:rgba(7,12,20,.72); border-color:var(--line-2); }}
     .app-page:not(.dashboard-page) input:focus,.app-page:not(.dashboard-page) select:focus {{ outline:2px solid rgba(84,228,224,.45); outline-offset:1px; border-color:#54e4e0; }}
     .app-page:not(.dashboard-page) .notice {{ color:#bdcad9; }}
+    .app-page:not(.dashboard-page) dialog {{ color:#e7edf5; border-color:rgba(255,255,255,.2); background:linear-gradient(145deg,rgba(34,49,66,.88),rgba(13,22,34,.82)); box-shadow:0 28px 80px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.12); }}
+    .app-page:not(.dashboard-page) dialog p {{ color:#bdcad9; }}
+    .app-page:not(.dashboard-page) dialog label {{ color:#d5e0eb; }}
+    .app-page:not(.dashboard-page) dialog input {{ color:#edf4fa; background:rgba(7,12,20,.5); border-color:rgba(127,179,211,.24); }}
+    .app-page:not(.dashboard-page) dialog input:focus {{ outline:2px solid rgba(84,228,224,.45); border-color:#54e4e0; }}
     .app-page:not(.dashboard-page) .transaction-disclosure summary {{ transition:border-color .2s ease,background .2s ease; }}
     .app-page:not(.dashboard-page) .transaction-disclosure summary:hover {{ border-color:rgba(84,228,224,.36); background:rgba(17,28,44,.88); }}
     .app-page:not(.dashboard-page) .transaction-disclosure .section-title {{ color:var(--ink); font-family:ui-sans-serif,system-ui,sans-serif; }}
@@ -1005,32 +1028,511 @@ def _job_visualizations(job_id, job):
 
 @app.get("/dev.html", response_class=HTMLResponse)
 def development_page():
-        return page("Development", """
-            <h1>Development</h1>
-            <p class="lead">Ledgerly statement processing and report tools.</p>
-            <section class="kpis" aria-label="Supported input formats">
-                <div class="kpi"><div class="k-label">PDF</div><div class="k-value">Statements</div><div class="k-sub">Text and column-aligned transaction layouts</div></div>
-                <div class="kpi"><div class="k-label">Spreadsheets</div><div class="k-value">XLSX / XLS / CSV</div><div class="k-sub">Date, description, credit, debit, and balance columns</div></div>
-                <div class="kpi"><div class="k-label">Report</div><div class="k-value">Excel</div><div class="k-sub">Monthly totals, extremes, and editable transaction rows</div></div>
-            </section>
-            <h2>Processing workflow</h2>
-            <div class="notice">Upload → extract statement rows → review and edit → validate balances → download or print the monthly report.</div>
-            <div class="btn-row"><a class="btn" href="/upload">Upload a statement</a></div>
-        """)
+    return page("Development", """
+        <style>
+          .dev-profile { --dev-cyan:#54e4e0; --dev-violet:#ae8aff; --dev-lime:#b7f477; --dev-text:#e7f0fa; --dev-muted:#899bb2; --dev-line:rgba(127,179,211,.16); color:var(--dev-text); }
+          .dev-shell { display:grid; grid-template-columns:220px minmax(0,1fr); overflow:hidden; border:1px solid var(--dev-line); border-radius:20px; background:rgba(8,14,24,.82); box-shadow:0 26px 72px -42px rgba(0,0,0,.92),0 0 48px rgba(84,228,224,.04); backdrop-filter:blur(16px); }
+          .dev-rail { position:sticky; top:82px; align-self:start; display:flex; flex-direction:column; gap:28px; min-height:560px; padding:24px 18px; border-right:1px solid var(--dev-line); background:rgba(11,17,28,.76); }
+          .dev-wordmark { display:inline-block; color:var(--dev-text); font-size:23px; font-weight:800; letter-spacing:-.06em; }
+          .dev-wordmark span { color:var(--dev-cyan); }
+          .dev-rail-label { display:block; margin-top:5px; color:var(--dev-muted); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.12em; text-transform:uppercase; }
+          .dev-nav { display:grid; gap:5px; }
+          .dev-nav a { display:flex; align-items:center; gap:10px; padding:10px 9px; border:1px solid transparent; border-radius:9px; color:var(--dev-muted); font-size:12px; font-weight:650; transition:color .18s ease,border-color .18s ease,background .18s ease; }
+          .dev-nav a span { color:var(--dev-cyan); font:10px ui-monospace,"SF Mono",Menlo,monospace; }
+          .dev-nav a:hover,.dev-nav a:focus-visible { color:var(--dev-text); border-color:var(--dev-line); background:rgba(84,228,224,.06); text-decoration:none; }
+          .dev-rail-foot { margin-top:auto; padding-top:16px; border-top:1px solid var(--dev-line); color:var(--dev-muted); font:9px/1.8 ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.08em; text-transform:uppercase; }
+          .dev-live { display:flex; align-items:center; gap:8px; margin-bottom:5px; color:var(--dev-lime); }
+          .dev-live::before { width:7px; height:7px; border-radius:50%; background:var(--dev-lime); box-shadow:0 0 12px rgba(183,244,119,.7); content:""; }
+          .dev-main { min-width:0; }
+          .dev-ribbon { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 26px; border-bottom:1px solid var(--dev-line); background:rgba(17,28,44,.48); color:var(--dev-muted); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.1em; text-transform:uppercase; }
+          .dev-ribbon-tag { padding:5px 9px; border:1px solid rgba(84,228,224,.2); border-radius:999px; background:rgba(84,228,224,.08); color:var(--dev-cyan); }
+          .dev-ribbon-meta { display:flex; flex-wrap:wrap; gap:14px; justify-content:flex-end; }
+          .dev-hero { padding:38px 30px 32px; border-bottom:1px solid var(--dev-line); background:radial-gradient(ellipse at 86% 0%,rgba(174,138,255,.09),transparent 38%),radial-gradient(ellipse at 10% 0%,rgba(84,228,224,.08),transparent 45%); }
+          .dev-kicker,.dev-overline { color:var(--dev-cyan); font:10px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.16em; text-transform:uppercase; }
+          .dev-kicker { display:flex; align-items:center; gap:9px; margin-bottom:17px; }
+          .dev-kicker::before { width:20px; height:1px; background:var(--dev-cyan); content:""; }
+          .dev-hero h1 { max-width:700px; margin:0 0 16px; color:var(--dev-text); font-size:clamp(38px,6vw,64px); font-weight:780; letter-spacing:-.065em; line-height:.98; }
+          .dev-hero h1 span { color:var(--dev-cyan); }
+          .dev-hero .dev-lede { max-width:590px; margin:0; color:#aab8ca; font-size:15px; line-height:1.75; }
+          .dev-section { padding:25px 30px; border-bottom:1px solid var(--dev-line); scroll-margin-top:82px; }
+          .dev-section:last-of-type { border-bottom:0; }
+          .dev-section-head { display:flex; align-items:center; gap:12px; margin-bottom:17px; }
+          .dev-section-number { flex:none; padding:4px 8px; border:1px solid rgba(84,228,224,.22); border-radius:6px; background:rgba(84,228,224,.08); color:var(--dev-cyan); font:10px ui-monospace,"SF Mono",Menlo,monospace; }
+          .dev-section-head h2 { margin:0; color:var(--dev-text); font-size:22px; letter-spacing:-.04em; }
+          .dev-section-head h2 em { color:var(--dev-violet); font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif; font-weight:400; }
+          .dev-section-rule { height:1px; flex:1; background:linear-gradient(90deg,var(--dev-line),transparent); }
+          .dev-section p { max-width:72ch; margin:0 0 11px; color:#aab8ca; font-size:13px; line-height:1.8; }
+          .dev-section p:last-child { margin-bottom:0; }
+          .dev-section strong { color:var(--dev-text); }
+          .dev-person { display:grid; grid-template-columns:minmax(180px,230px) minmax(0,1fr); border-bottom:1px solid var(--dev-line); background:rgba(17,28,44,.36); scroll-margin-top:82px; }
+          .dev-portrait { position:relative; min-height:330px; overflow:hidden; border-right:1px solid var(--dev-line); background:linear-gradient(145deg,rgba(84,228,224,.12),rgba(174,138,255,.1)),#101a29; }
+          .dev-portrait img { display:block; width:100%; height:100%; min-height:330px; object-fit:cover; object-position:center 16%; filter:grayscale(1) contrast(1.05); transition:filter .5s ease,transform .7s ease; }
+          .dev-portrait:hover img { filter:grayscale(0) contrast(1); transform:scale(1.035); }
+          .dev-portrait-label { position:absolute; top:0; left:0; padding:7px 10px; border-right:1px solid var(--dev-line); border-bottom:1px solid var(--dev-line); background:rgba(7,12,20,.84); color:var(--dev-cyan); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.1em; text-transform:uppercase; backdrop-filter:blur(10px); }
+          .dev-person-copy { display:flex; flex-direction:column; justify-content:center; padding:25px; }
+          .dev-person-copy .dev-overline { margin-bottom:7px; }
+          .dev-person-copy h2 { margin:0 0 8px; color:var(--dev-text); font-size:clamp(25px,3vw,34px); font-weight:780; letter-spacing:-.055em; line-height:1.05; }
+          .dev-role { align-self:flex-start; margin-bottom:13px; padding:5px 9px; border:1px solid rgba(174,138,255,.24); border-radius:6px; background:rgba(174,138,255,.09); color:#c2aaff; font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.06em; text-transform:uppercase; }
+          .dev-person-copy p { margin:0 0 9px; color:#aab8ca; font-size:12px; line-height:1.75; }
+          .dev-vision { margin-top:6px; padding:13px 15px; border:1px solid var(--dev-line); border-left:2px solid var(--dev-lime); border-radius:0 10px 10px 0; background:rgba(7,12,20,.48); color:var(--dev-text); font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif; font-size:15px; font-style:italic; }
+          .dev-vision span { display:block; margin-bottom:4px; color:var(--dev-lime); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.12em; text-transform:uppercase; }
+          .dev-principles { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:16px; }
+          .dev-principle { min-width:0; padding:15px; border:1px solid var(--dev-line); border-radius:12px; background:linear-gradient(145deg,rgba(20,33,51,.72),rgba(12,21,34,.6)); transition:transform .18s ease,border-color .18s ease,box-shadow .18s ease; }
+          .dev-principle:hover { transform:translateY(-2px); border-color:rgba(84,228,224,.32); box-shadow:0 12px 28px -22px rgba(84,228,224,.4); }
+          .dev-principle span { display:block; margin-bottom:14px; color:var(--dev-violet); font:9px ui-monospace,"SF Mono",Menlo,monospace; }
+          .dev-principle h3 { margin:0 0 5px; color:var(--dev-text); font:700 15px ui-sans-serif,system-ui,sans-serif; }
+          .dev-principle p { margin:0; color:var(--dev-muted); font-size:11px; line-height:1.6; }
+          .dev-stack { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-top:15px; }
+          .dev-stack-item { display:flex; align-items:baseline; gap:10px; min-width:0; padding:11px 12px; border:1px solid var(--dev-line); border-radius:9px; background:rgba(17,28,44,.52); transition:border-color .18s ease,background .18s ease; }
+          .dev-stack-item:hover { border-color:rgba(84,228,224,.3); background:rgba(84,228,224,.055); }
+          .dev-stack-code { flex:none; color:var(--dev-cyan); font:9px ui-monospace,"SF Mono",Menlo,monospace; }
+          .dev-stack-item strong { color:var(--dev-text); font-size:11px; }
+          .dev-stack-item small { color:var(--dev-muted); font-size:10px; }
+          .dev-next { background:radial-gradient(ellipse at 100% 100%,rgba(174,138,255,.08),transparent 45%); }
+          .dev-closing { position:relative; overflow:hidden; padding:32px 24px; border-top:1px solid var(--dev-line); background:linear-gradient(135deg,rgba(84,228,224,.08),rgba(174,138,255,.07)); text-align:center; }
+          .dev-closing::before { position:absolute; inset:0; background-image:linear-gradient(rgba(84,228,224,.025) 1px,transparent 1px),linear-gradient(90deg,rgba(84,228,224,.025) 1px,transparent 1px); background-size:32px 32px; content:""; pointer-events:none; }
+          .dev-closing-inner { position:relative; }
+          .dev-closing h2 { margin:9px 0 15px; color:var(--dev-text); font-size:clamp(20px,3vw,29px); letter-spacing:-.05em; }
+          .dev-closing h2 em { color:var(--dev-cyan); font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif; font-weight:400; }
+          .dev-closing-actions { display:flex; justify-content:center; flex-wrap:wrap; gap:10px; }
+          .dev-closing .btn.secondary { border:1px solid var(--dev-line); background:rgba(17,28,44,.78); color:var(--dev-cyan); }
+          .dev-footer { display:flex; justify-content:space-between; gap:10px; padding:13px 20px; color:var(--dev-muted); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.07em; text-transform:uppercase; }
+          .dev-footer strong { color:var(--dev-text); font-weight:600; }
+          .dev-profile :focus-visible { outline:2px solid var(--dev-cyan); outline-offset:3px; }
+          @media(max-width:900px) { .dev-shell { grid-template-columns:1fr; } .dev-rail { position:static; min-height:0; gap:14px; padding:17px 20px; border-right:0; border-bottom:1px solid var(--dev-line); } .dev-nav { display:flex; flex-wrap:wrap; gap:5px; } .dev-nav a { padding:7px 8px; } .dev-rail-foot { display:none; } .dev-person { grid-template-columns:minmax(170px,30%) minmax(0,1fr); } }
+          @media(max-width:600px) { .dev-ribbon { align-items:flex-start; padding:11px 16px; } .dev-ribbon-meta { display:none; } .dev-hero { padding:28px 19px 24px; } .dev-section { padding:21px 19px; } .dev-person { grid-template-columns:1fr; } .dev-portrait { min-height:260px; max-height:320px; border-right:0; border-bottom:1px solid var(--dev-line); } .dev-portrait img { min-height:260px; max-height:320px; } .dev-person-copy { padding:20px; } .dev-principles,.dev-stack { grid-template-columns:1fr; } .dev-principle { padding:13px; } .dev-principle span { margin-bottom:8px; } .dev-footer { flex-direction:column; } }
+          @media(prefers-reduced-motion:reduce) { .dev-profile *, .dev-profile *::before, .dev-profile *::after { animation:none!important; transition:none!important; scroll-behavior:auto!important; } }
+        </style>
+        <div class="dev-profile">
+          <div class="dev-shell">
+            <aside class="dev-rail" aria-label="Developer profile sections">
+              <div><a class="dev-wordmark" href="#dev-top">Ledgerly<span>.</span></a><span class="dev-rail-label">About · Profile &amp; platform</span></div>
+              <nav class="dev-nav" aria-label="On this page">
+                <a href="#developer"><span>01</span> Developer</a>
+                <a href="#platform"><span>02</span> Platform</a>
+                <a href="#philosophy"><span>03</span> Philosophy</a>
+                <a href="#technology"><span>04</span> Technology</a>
+                <a href="#next"><span>05</span> What’s next</a>
+              </nav>
+              <div class="dev-rail-foot"><div class="dev-live">Processing overview</div>Document → Data → Workbook</div>
+            </aside>
+            <div class="dev-main">
+              <div class="dev-ribbon"><span class="dev-ribbon-tag">About Ledgerly</span><div class="dev-ribbon-meta"><span>FinTech</span><span>Document engineering</span><span>2026</span></div></div>
+              <header class="dev-hero" id="dev-top">
+                <div class="dev-kicker">Financial data, re-engineered</div>
+                <h1>Simplifying <span>financial</span><br>data.</h1>
+                <p class="dev-lede">Engineering better possibilities — Ledgerly turns complex bank statements into structured, meaningful, accessible information.</p>
+              </header>
+              <section class="dev-person" id="developer" aria-labelledby="dev-person-title">
+                <div class="dev-portrait"><span class="dev-portrait-label">01 / Developer</span><img src="https://res.cloudinary.com/dwpr0xrjq/image/upload/v1753267619/Leslie_Osale_j6phf5.jpg" alt="Portrait of Leslie Osale, founder and developer of Ledgerly" loading="lazy"></div>
+                <div class="dev-person-copy">
+                  <span class="dev-overline">Meet the developer</span>
+                  <h2 id="dev-person-title">Leslie Osale</h2>
+                  <span class="dev-role">Founder &amp; Developer — Ledgerly</span>
+                  <p>Behind Ledgerly is Leslie Osale, an Economics graduate with a strong interest in software development, data science, financial technology and business intelligence.</p>
+                  <p>Driven by curiosity and a passion for solving practical problems through technology, Leslie conceptualized and developed Ledgerly to address the inefficiencies associated with traditional bank statement processing.</p>
+                  <p>Combining financial knowledge with programming and data analytics, he is building a platform that bridges the gap between financial documentation and intelligent data processing.</p>
+                  <p>For Leslie, Ledgerly represents more than a software application. It is an ongoing engineering journey focused on turning practical challenges into technology-driven solutions.</p>
+                  <div class="dev-vision"><span>The vision</span>Build technology that makes financial information easier to process, understand and use.</div>
+                </div>
+              </section>
+              <section class="dev-section" id="platform" aria-labelledby="dev-platform-title">
+                <div class="dev-section-head"><span class="dev-section-number">02</span><h2 id="dev-platform-title">The <em>Platform</em></h2><span class="dev-section-rule"></span></div>
+                <p><strong>Ledgerly</strong> is a financial technology platform built to transform the way bank statements are processed, organized and understood.</p>
+                <p>Created to address the challenges of manual financial data processing, Ledgerly combines software engineering, document processing and data analytics to turn complex bank statements into structured, meaningful and accessible financial information.</p>
+                <p>PDF, Excel and CSV statements can be uploaded for transaction extraction. Password-protected PDFs prompt for a password, and scanned PDFs can be read with OCR. Extracted rows are editable, balance checks surface issues for review, and monthly summaries can be exported to Excel or printed.</p>
+                <p>From transaction extraction and balance validation to monthly financial summaries and organized Excel reports, Ledgerly is designed to make financial workflows more efficient, accurate and manageable.</p>
+              </section>
+              <section class="dev-section" id="philosophy" aria-labelledby="dev-philosophy-title">
+                <div class="dev-section-head"><span class="dev-section-number">03</span><h2 id="dev-philosophy-title">Our <em>Philosophy</em></h2><span class="dev-section-rule"></span></div>
+                <p>We believe financial technology should do more than automate repetitive tasks. It should simplify complex processes, improve the accessibility of information and empower people to make better use of their data. Our approach is built around three principles:</p>
+                <div class="dev-principles">
+                  <article class="dev-principle"><span>P_01</span><h3>Simplicity</h3><p>Making complex financial processes easier to manage.</p></article>
+                  <article class="dev-principle"><span>P_02</span><h3>Precision</h3><p>Prioritizing transaction integrity and reliable data processing.</p></article>
+                  <article class="dev-principle"><span>P_03</span><h3>Innovation</h3><p>Continuously exploring better ways to transform financial information into useful insights.</p></article>
+                </div>
+              </section>
+              <section class="dev-section" id="technology" aria-labelledby="dev-technology-title">
+                <div class="dev-section-head"><span class="dev-section-number">04</span><h2 id="dev-technology-title">The <em>Technology</em></h2><span class="dev-section-rule"></span></div>
+                <p>Ledgerly is engineered using a Python-based backend architecture powered by FastAPI. Its processing workflow brings together document extraction, transaction parsing, data validation and automated Excel reporting.</p>
+                <div class="dev-stack" aria-label="Technology stack">
+                  <div class="dev-stack-item"><span class="dev-stack-code">[PY]</span><strong>Python</strong><small>Core processing and logic</small></div>
+                  <div class="dev-stack-item"><span class="dev-stack-code">[API]</span><strong>FastAPI</strong><small>Backend and request handling</small></div>
+                  <div class="dev-stack-item"><span class="dev-stack-code">[PDF]</span><strong>pdfplumber &amp; pikepdf</strong><small>PDF text extraction and password handling</small></div>
+                  <div class="dev-stack-item"><span class="dev-stack-code">[OCR]</span><strong>PDFium, RapidOCR &amp; ONNX Runtime</strong><small>Scanned-page rendering and text recognition</small></div>
+                  <div class="dev-stack-item"><span class="dev-stack-code">[DATA]</span><strong>Transaction processing</strong><small>Parsing, validation and monthly summaries</small></div>
+                  <div class="dev-stack-item"><span class="dev-stack-code">[XLS]</span><strong>openpyxl</strong><small>Excel workbook generation and reporting</small></div>
+                </div>
+                <p style="margin-top:14px">The platform continues to evolve, with ongoing improvements focused on extraction accuracy, performance, document compatibility and reliability. Scanned-document OCR models may need to download the first time OCR is used.</p>
+              </section>
+              <section class="dev-section dev-next" id="next" aria-labelledby="dev-next-title">
+                <div class="dev-section-head"><span class="dev-section-number">05</span><h2 id="dev-next-title">Towards <em>what’s next</em></h2><span class="dev-section-rule"></span></div>
+                <p>Ledgerly is an evolving project with ambitions beyond document conversion. Our long-term direction is to explore smarter financial reconciliation, deeper transaction analytics, automated reporting and more accessible financial data tools.</p>
+              </section>
+              <section class="dev-closing" aria-labelledby="dev-closing-title">
+                <div class="dev-closing-inner"><span class="dev-overline">// End of profile</span><h2 id="dev-closing-title">Ledgerly. <em>Making financial data work smarter.</em></h2><div class="dev-closing-actions"><a class="btn secondary" href="#dev-top">Back to top ↑</a><a class="btn" href="/upload">Upload a statement</a></div></div>
+              </section>
+              <footer class="dev-footer"><span>© Ledgerly — Financial data, re-engineered</span><strong>// END_OF_PROFILE</strong></footer>
+            </div>
+          </div>
+        </div>
+    """)
 
 
 @app.get("/help.html", response_class=HTMLResponse)
 def help_page():
-        return page("Help", """
-            <h1>Help</h1>
-            <p class="lead">Upload a statement, review the extracted transactions, then use the monthly table or Excel export.</p>
-            <div class="notice">If a PDF is password-protected, Ledgerly will ask for its password before processing.</div>
-            <h2>Using a report</h2>
-            <div class="notice">Expand “Editable extracted transactions” to review or correct rows. The unused credit or debit side displays as 0.00. Save edits to recalculate the monthly totals and validation.</div>
-            <h2>When extraction needs review</h2>
-            <div class="notice">Check dates, descriptions, credits, debits, and balances against the original statement. Scanned or image-only PDFs may not contain readable text and can require a text-based statement or manual correction.</div>
-            <div class="btn-row"><a class="btn" href="/upload">Upload a statement</a></div>
-        """)
+    faqs = [
+        (
+            "What file formats and sizes does Ledgerly support?",
+            "Upload PDF, XLSX, XLS, or CSV statements up to 20 MB. Results depend on the layout and readability of the statement.",
+        ),
+        (
+            "Can I upload a password-protected PDF?",
+            "Yes. Ledgerly prompts for the PDF's document password when needed. If it is rejected, check the password and try again. Never enter your online banking password, PIN, or OTP.",
+        ),
+        (
+            "Can Ledgerly read scanned statements?",
+            "Yes. Image-only PDF pages are processed with OCR. First-time OCR use may require the server to download its English recognition models. Review OCR-extracted dates, descriptions, and amounts against the original.",
+        ),
+        (
+            "Why did my statement fail to process?",
+            "Check that the file opens normally, is no larger than 20 MB, and uses a supported format. For a protected PDF, verify its document password. Scans should be upright, clear, and legible.",
+        ),
+        (
+            "Are extracted transactions automatically verified?",
+            "Ledgerly runs validation checks, including balance arithmetic where the statement provides enough information. Review every row and any flagged issues against the original statement; you can edit rows and save them to recalculate the results.",
+        ),
+        (
+            "What can I download after processing?",
+            "Download the Excel report for the extracted transactions and monthly summaries. The results page also lets you review edits and print the available tables.",
+        ),
+    ]
+    faq_markup = "".join(
+        f"""
+        <article class="support-faq-item">
+          <h3><button class="support-faq-question" id="faq-question-{index}" type="button" aria-expanded="false" aria-controls="faq-answer-{index}">
+            <span class="support-faq-number">Q_{index:02d}</span>
+            <span class="support-faq-text">{html.escape(question)}</span>
+            <span class="support-faq-toggle" aria-hidden="true">+</span>
+          </button></h3>
+          <div class="support-faq-answer" id="faq-answer-{index}" role="region" aria-labelledby="faq-question-{index}" hidden>
+            <p>{html.escape(answer)}</p>
+          </div>
+        </article>"""
+        for index, (question, answer) in enumerate(faqs, start=1)
+    )
+    return page("Help", f"""
+      <style>
+        .support-page {{ --support-bg:#070b13; --support-panel:#0d1522; --support-panel-raised:#111c2c; --support-line:rgba(127,179,211,.15); --support-cyan:#54e4e0; --support-violet:#ae8aff; --support-lime:#b7f477; --support-red:#ff8b91; --support-text:#e7f0fa; --support-muted:#899bb2; color:var(--support-text); }}
+        .support-page [hidden] {{ display:none!important; }}
+        .support-shell {{ display:grid; grid-template-columns:208px minmax(0,1fr); overflow:hidden; border:1px solid var(--support-line); border-radius:20px; background:rgba(8,14,24,.84); box-shadow:0 26px 72px -42px rgba(0,0,0,.92),0 0 48px rgba(84,228,224,.04); backdrop-filter:blur(16px); }}
+        .support-rail {{ position:sticky; top:82px; align-self:start; display:flex; flex-direction:column; gap:25px; min-height:640px; padding:22px 14px; border-right:1px solid var(--support-line); background:rgba(11,17,28,.76); }}
+        .support-brand {{ color:var(--support-text); font-size:21px; font-weight:800; letter-spacing:-.06em; }}
+        .support-brand span {{ color:var(--support-cyan); }}
+        .support-version {{ display:block; margin-top:5px; color:var(--support-muted); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.1em; text-transform:uppercase; }}
+        .support-nav-label {{ display:flex; align-items:center; gap:8px; margin-bottom:9px; color:var(--support-muted); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.12em; text-transform:uppercase; }}
+        .support-nav-label::after {{ height:1px; flex:1; background:var(--support-line); content:""; }}
+        .support-nav {{ display:grid; gap:4px; }}
+        .support-nav a {{ display:flex; align-items:center; gap:9px; padding:9px 7px; border-left:2px solid transparent; border-radius:0 7px 7px 0; color:var(--support-muted); font-size:11px; font-weight:650; transition:color .18s ease,border-color .18s ease,background .18s ease; }}
+        .support-nav a span {{ color:#528f96; font:9px ui-monospace,"SF Mono",Menlo,monospace; }}
+        .support-nav a:hover,.support-nav a:focus-visible {{ border-left-color:var(--support-cyan); background:rgba(84,228,224,.06); color:var(--support-text); text-decoration:none; }}
+        .support-nav a:hover span {{ color:var(--support-cyan); }}
+        .support-rail-foot {{ margin-top:auto; padding-top:14px; border-top:1px solid var(--support-line); color:var(--support-muted); font:9px/1.8 ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.07em; text-transform:uppercase; }}
+        .support-status {{ display:flex; align-items:center; gap:7px; margin-bottom:4px; color:var(--support-lime); }}
+        .support-status::before {{ width:6px; height:6px; border-radius:50%; background:var(--support-lime); box-shadow:0 0 10px rgba(183,244,119,.6); content:""; }}
+        .support-main {{ min-width:0; }}
+        .support-topbar {{ display:flex; align-items:center; gap:8px; padding:10px 20px; border-bottom:1px solid var(--support-line); background:rgba(17,28,44,.48); color:var(--support-muted); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.09em; text-transform:uppercase; }}
+        .support-topbar .support-path-separator {{ color:var(--support-cyan); }}
+        .support-topbar .support-path-active {{ color:var(--support-cyan); }}
+        .support-topbar .support-spacer {{ flex:1; }}
+        .support-clock {{ color:var(--support-lime); white-space:nowrap; }}
+        .support-hero {{ padding:30px 24px 24px; border-bottom:1px solid var(--support-line); background:radial-gradient(ellipse at 86% 0%,rgba(174,138,255,.075),transparent 40%),radial-gradient(ellipse at 8% 0%,rgba(84,228,224,.07),transparent 44%); }}
+        .support-kicker {{ display:flex; align-items:center; gap:9px; margin-bottom:14px; color:var(--support-cyan); font:9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.13em; text-transform:uppercase; }}
+        .support-kicker-tag {{ padding:4px 7px; border:1px solid rgba(84,228,224,.2); border-radius:4px; background:rgba(84,228,224,.07); }}
+        .support-hero h1 {{ margin:0 0 9px; color:var(--support-text); font-size:clamp(29px,4vw,43px); font-weight:780; letter-spacing:-.06em; line-height:1.04; }}
+        .support-hero h1 span {{ color:var(--support-cyan); }}
+        .support-lede {{ max-width:62ch; margin:0 0 18px; color:#aab8ca; font-size:13px; line-height:1.7; }}
+        .support-terminal {{ max-width:620px; border:1px solid rgba(84,228,224,.26); border-radius:11px; background:rgba(7,12,20,.62); box-shadow:0 0 24px -8px rgba(84,228,224,.15); }}
+        .support-terminal-head {{ display:flex; align-items:center; gap:5px; padding:8px 10px; border-bottom:1px solid var(--support-line); background:rgba(84,228,224,.035); }}
+        .support-terminal-dot {{ width:6px; height:6px; border-radius:50%; background:#78909a; opacity:.72; }}
+        .support-terminal-dot:first-child {{ background:var(--support-red); }}
+        .support-terminal-dot:nth-child(2) {{ background:#f6cb70; }}
+        .support-terminal-dot:nth-child(3) {{ background:var(--support-lime); }}
+        .support-terminal-title {{ margin-left:6px; color:var(--support-muted); font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.08em; text-transform:uppercase; }}
+        .support-search-row {{ display:flex; align-items:center; gap:9px; padding:10px 12px; }}
+        .support-search-prompt {{ color:var(--support-cyan); font:600 13px ui-monospace,"SF Mono",Menlo,monospace; }}
+        .support-search {{ width:100%; min-width:0; padding:4px 0; border:0; outline:none; background:transparent; color:var(--support-text); font:12px ui-monospace,"SF Mono",Menlo,monospace; }}
+        .support-search::placeholder {{ color:var(--support-muted); opacity:.8; }}
+        .support-search:focus-visible {{ outline:2px solid var(--support-cyan); outline-offset:3px; border-radius:2px; }}
+        .support-search-foot {{ padding:7px 12px; border-top:1px solid var(--support-line); color:var(--support-muted); font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.05em; }}
+        .support-section {{ padding:23px 24px; border-bottom:1px solid var(--support-line); scroll-margin-top:82px; }}
+        .support-section:last-of-type {{ border-bottom:0; }}
+        .support-section-head {{ display:flex; align-items:center; gap:10px; margin-bottom:14px; flex-wrap:wrap; }}
+        .support-section-number {{ padding:4px 7px; border:1px solid rgba(84,228,224,.22); border-radius:4px; background:rgba(84,228,224,.09); color:var(--support-cyan); font:9px ui-monospace,"SF Mono",Menlo,monospace; }}
+        .support-section-head h2 {{ margin:0; color:var(--support-text); font-size:clamp(17px,2.4vw,22px); letter-spacing:-.04em; }}
+        .support-section-head h2 em {{ color:var(--support-cyan); font-style:normal; }}
+        .support-section-rule {{ height:1px; min-width:18px; flex:1; background:linear-gradient(90deg,var(--support-line),transparent); }}
+        .support-section-meta {{ color:var(--support-muted); font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.06em; text-transform:uppercase; }}
+        .support-section-intro {{ margin:0 0 13px; color:#aab8ca; font-size:12px; line-height:1.7; }}
+        .support-steps,.support-troubles {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }}
+        .support-step {{ position:relative; overflow:hidden; padding:13px; border:1px solid var(--support-line); border-radius:10px; background:linear-gradient(155deg,rgba(84,228,224,.035),rgba(7,12,20,.42)); transition:transform .18s ease,border-color .18s ease,box-shadow .18s ease; }}
+        .support-step::before {{ position:absolute; top:0; left:0; right:0; height:1px; background:linear-gradient(90deg,var(--support-cyan),transparent); opacity:0; content:""; transition:opacity .18s ease; }}
+        .support-step:hover {{ transform:translateY(-2px); border-color:rgba(84,228,224,.32); box-shadow:0 0 25px -14px rgba(84,228,224,.4); }}
+        .support-step:hover::before {{ opacity:1; }}
+        .support-step-top {{ display:flex; justify-content:space-between; align-items:baseline; margin-bottom:8px; }}
+        .support-step-num {{ color:rgba(84,228,224,.55); font-size:21px; font-weight:750; letter-spacing:-.06em; line-height:1; }}
+        .support-step-code {{ padding:2px 5px; border:1px solid var(--support-line); color:var(--support-muted); font:8px ui-monospace,"SF Mono",Menlo,monospace; }}
+        .support-step h3,.support-trouble h3 {{ margin:0 0 4px; color:var(--support-text); font-size:12px; font-weight:700; line-height:1.35; }}
+        .support-step p,.support-trouble p {{ margin:0; color:var(--support-muted); font-size:10px; line-height:1.6; }}
+        .support-faq {{ overflow:hidden; border:1px solid var(--support-line); border-radius:10px; background:rgba(7,12,20,.46); }}
+        .support-faq-item + .support-faq-item {{ border-top:1px solid var(--support-line); }}
+        .support-faq-item h3 {{ margin:0; }}
+        .support-faq-question {{ display:flex; width:100%; align-items:center; gap:10px; padding:12px; border:0; background:transparent; color:#bdcad9; text-align:left; font:500 11px ui-monospace,"SF Mono",Menlo,monospace; cursor:pointer; transition:background .16s ease,color .16s ease; }}
+        .support-faq-question:hover,.support-faq-question[aria-expanded="true"] {{ background:rgba(84,228,224,.055); color:var(--support-text); }}
+        .support-faq-number {{ flex:none; color:var(--support-cyan); font-size:9px; }}
+        .support-faq-text {{ flex:1; }}
+        .support-faq-toggle {{ flex:none; color:var(--support-cyan); font-size:17px; line-height:1; transition:transform .18s ease; }}
+        .support-faq-question[aria-expanded="true"] .support-faq-toggle {{ transform:rotate(45deg); }}
+        .support-faq-answer {{ padding:0 12px 12px 48px; }}
+        .support-faq-answer p {{ margin:0; color:var(--support-muted); font-size:11px; line-height:1.7; }}
+        .support-empty {{ margin:0; padding:14px; color:var(--support-muted); font-size:11px; }}
+        .support-trouble {{ display:flex; align-items:flex-start; gap:9px; padding:11px; border:1px solid var(--support-line); border-radius:9px; background:rgba(7,12,20,.42); transition:border-color .18s ease,opacity .18s ease; }}
+        .support-error-tag {{ flex:none; padding:3px 5px; border:1px solid rgba(255,139,145,.26); border-radius:4px; background:rgba(255,139,145,.07); color:var(--support-red); font:8px ui-monospace,"SF Mono",Menlo,monospace; }}
+        .support-trouble h3 {{ font-size:11px; }}
+        .support-trouble p {{ font-size:10px; }}
+        .support-contact-intro {{ margin:0 0 12px; color:var(--support-muted); font-size:11px; }}
+        .support-contacts {{ display:grid; gap:8px; }}
+        .support-contact-card {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:11px 12px; border:1px solid var(--support-line); border-radius:9px; background:rgba(7,12,20,.42); transition:border-color .18s ease,background .18s ease; }}
+        .support-contact-card:hover {{ border-color:rgba(84,228,224,.3); background:rgba(84,228,224,.025); }}
+        .support-contact-label {{ margin-bottom:3px; color:#e7cb82; font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.08em; text-transform:uppercase; }}
+        .support-contact-value {{ color:var(--support-text); font:11px ui-monospace,"SF Mono",Menlo,monospace; overflow-wrap:anywhere; }}
+        .support-contact-actions {{ display:flex; gap:6px; flex-wrap:wrap; }}
+        .support-action {{ display:inline-flex; min-height:34px; align-items:center; justify-content:center; padding:0 10px; border:1px solid rgba(84,228,224,.3); border-radius:7px; background:rgba(84,228,224,.07); color:var(--support-cyan); font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.06em; text-transform:uppercase; cursor:pointer; transition:background .16s ease,color .16s ease,border-color .16s ease; }}
+        .support-action:hover {{ border-color:var(--support-cyan); background:var(--support-cyan); color:#071318; text-decoration:none; }}
+        .support-action.ghost {{ border-color:var(--support-line); background:transparent; color:var(--support-muted); }}
+        .support-action.ghost:hover {{ border-color:rgba(84,228,224,.3); background:rgba(84,228,224,.07); color:var(--support-cyan); }}
+        .support-feedback {{ min-height:17px; margin:7px 0 0; color:var(--support-cyan); font-size:10px; }}
+        .support-report {{ position:relative; overflow:hidden; margin-top:13px; border:1px solid rgba(174,138,255,.3); border-radius:11px; background:rgba(7,12,20,.55); box-shadow:0 0 30px -20px rgba(174,138,255,.5); }}
+        .support-report::before {{ position:absolute; top:0; left:0; right:0; height:2px; background:linear-gradient(90deg,var(--support-violet),var(--support-cyan),transparent); content:""; }}
+        .support-report-head {{ display:flex; justify-content:space-between; gap:7px; flex-wrap:wrap; padding:10px 12px; border-bottom:1px solid var(--support-line); }}
+        .support-report-head strong {{ color:var(--support-violet); font:600 9px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.1em; text-transform:uppercase; }}
+        .support-report-head span {{ color:var(--support-muted); font:8px ui-monospace,"SF Mono",Menlo,monospace; text-transform:uppercase; }}
+        .support-report-body {{ padding:12px; }}
+        .support-field {{ margin-bottom:10px; }}
+        .support-field label {{ display:block; margin-bottom:5px; color:var(--support-muted); font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.08em; text-transform:uppercase; }}
+        .support-field label::before {{ color:var(--support-cyan); content:"> "; }}
+        .support-field input,.support-field select,.support-field textarea {{ width:100%; min-height:38px; padding:9px 10px; border:1px solid var(--support-line); border-radius:7px; outline:none; background:var(--support-panel); color:var(--support-text); font:11px ui-monospace,"SF Mono",Menlo,monospace; }}
+        .support-field textarea {{ min-height:90px; resize:vertical; }}
+        .support-field select option {{ background:var(--support-panel); color:var(--support-text); }}
+        .support-field input:focus,.support-field select:focus,.support-field textarea:focus {{ border-color:rgba(84,228,224,.55); box-shadow:0 0 0 3px rgba(84,228,224,.08); }}
+        .support-field input::placeholder,.support-field textarea::placeholder {{ color:var(--support-muted); opacity:.7; }}
+        .support-form-foot {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }}
+        .support-form-note {{ flex:1; min-width:180px; color:var(--support-muted); font:9px/1.6 ui-monospace,"SF Mono",Menlo,monospace; }}
+        .support-form-note::before {{ color:#e7cb82; content:"// "; }}
+        .support-security {{ border-bottom:1px solid rgba(255,139,145,.2); background:repeating-linear-gradient(45deg,rgba(255,139,145,.018) 0,rgba(255,139,145,.018) 8px,transparent 8px,transparent 16px),rgba(122,42,42,.08); }}
+        .support-security-badge {{ display:inline-flex; align-items:center; gap:6px; margin-bottom:10px; padding:4px 7px; border:1px solid rgba(255,139,145,.25); border-radius:5px; background:rgba(255,139,145,.07); color:var(--support-red); font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.08em; text-transform:uppercase; }}
+        .support-security h2 {{ margin:0 0 10px; color:var(--support-red); font-size:18px; }}
+        .support-security p {{ margin:0 0 8px; color:#d5aeb2; font-size:11px; line-height:1.7; }}
+        .support-security p:last-child {{ margin-bottom:0; }}
+        .support-security strong {{ color:#ffd0d3; }}
+        .support-closing {{ position:relative; overflow:hidden; padding:27px 20px; border-bottom:1px solid var(--support-line); background:radial-gradient(ellipse at 50% 120%,rgba(84,228,224,.11),transparent 65%),rgba(11,17,28,.6); text-align:center; }}
+        .support-closing-kicker {{ color:var(--support-cyan); font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.14em; text-transform:uppercase; }}
+        .support-closing h2 {{ margin:8px 0 13px; color:var(--support-text); font-size:clamp(18px,3vw,25px); letter-spacing:-.045em; }}
+        .support-closing h2 em {{ color:var(--support-cyan); font-style:normal; }}
+        .support-footer {{ display:flex; justify-content:space-between; gap:9px; flex-wrap:wrap; padding:11px 17px; background:rgba(7,12,20,.42); color:var(--support-muted); font:8px ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:.06em; text-transform:uppercase; }}
+        .support-footer .support-footer-signature {{ color:var(--support-cyan); }}
+        .support-page :focus-visible {{ outline:2px solid var(--support-cyan); outline-offset:3px; }}
+        @media(max-width:900px) {{ .support-shell {{ grid-template-columns:1fr; }} .support-rail {{ position:static; min-height:0; gap:14px; padding:15px 18px; border-right:0; border-bottom:1px solid var(--support-line); }} .support-nav {{ display:flex; flex-wrap:wrap; gap:4px; }} .support-nav a {{ padding:7px 6px; font-size:10px; }} .support-rail-foot {{ display:none; }} }}
+        @media(max-width:600px) {{ .support-topbar {{ padding:9px 14px; font-size:8px; }} .support-clock {{ display:none; }} .support-hero {{ padding:23px 16px 19px; }} .support-section {{ padding:19px 16px; }} .support-steps,.support-troubles {{ grid-template-columns:1fr; }} .support-section-meta {{ width:100%; margin-left:34px; }} .support-contact-card {{ align-items:flex-start; flex-direction:column; }} .support-contact-actions {{ width:100%; }} .support-action {{ flex:1; }} .support-form-note {{ min-width:100%; }} .support-footer {{ flex-direction:column; }} }}
+        @media(prefers-reduced-motion:reduce) {{ .support-page *, .support-page *::before, .support-page *::after {{ scroll-behavior:auto!important; animation:none!important; transition:none!important; }} }}
+      </style>
+      <div class="support-page">
+        <div class="support-shell">
+          <aside class="support-rail" aria-label="Help and support sections">
+            <div><a class="support-brand" href="#support-top">Ledgerly<span>_</span></a><span class="support-version">Help &amp; support</span></div>
+            <nav aria-label="Support topics">
+              <span class="support-nav-label">Support index</span>
+              <div class="support-nav">
+                <a href="#getting-started"><span>01</span> Getting started</a>
+                <a href="#faq"><span>02</span> FAQs</a>
+                <a href="#troubleshooting"><span>03</span> Troubleshooting</a>
+                <a href="#contact"><span>04</span> Contact support</a>
+                <a href="#security"><span>05</span> Security notice</a>
+              </div>
+            </nav>
+            <div class="support-rail-foot"><div class="support-status">Support information</div>PDF · XLSX · XLS · CSV<br>Maximum upload: 20 MB</div>
+          </aside>
+          <div class="support-main">
+            <div class="support-topbar" aria-label="Breadcrumb"><span>Ledgerly</span><span class="support-path-separator">/</span><span>Support</span><span class="support-path-separator">/</span><span class="support-path-active">Help centre</span><span class="support-spacer"></span><time class="support-clock" id="support-clock" aria-label="East Africa Time">--:--:-- EAT</time></div>
+            <header class="support-hero" id="support-top">
+              <div class="support-kicker"><span class="support-kicker-tag">Support centre</span><span>// Help &amp; support</span></div>
+              <h1>How can we <span>help</span> you?</h1>
+              <p class="support-lede">Find answers, resolve processing issues and get help turning your statement into a report you can review.</p>
+              <div class="support-terminal" role="search">
+                <div class="support-terminal-head"><span class="support-terminal-dot"></span><span class="support-terminal-dot"></span><span class="support-terminal-dot"></span><span class="support-terminal-title">Search support topics</span></div>
+                <div class="support-search-row"><span class="support-search-prompt" aria-hidden="true">$</span><input class="support-search" id="support-search" type="search" placeholder="Search for help and answers…" aria-label="Search frequently asked questions and troubleshooting topics" autocomplete="off"></div>
+                <div class="support-search-foot" id="support-search-status" role="status" aria-live="polite">Search FAQs and troubleshooting · press Esc to clear</div>
+              </div>
+            </header>
+            <section class="support-section" id="getting-started" aria-labelledby="support-start-title">
+              <div class="support-section-head"><span class="support-section-number">01</span><h2 id="support-start-title">Getting <em>started</em></h2><span class="support-section-rule"></span><span class="support-section-meta">4 steps</span></div>
+              <p class="support-section-intro">Follow these steps to turn a statement into an organized, editable Excel report.</p>
+              <div class="support-steps">
+                <article class="support-step"><div class="support-step-top"><span class="support-step-num">01</span><span class="support-step-code">UPLOAD</span></div><h3>Choose your statement</h3><p>Upload a PDF, XLSX, XLS, or CSV file up to 20 MB.</p></article>
+                <article class="support-step"><div class="support-step-top"><span class="support-step-num">02</span><span class="support-step-code">ACCESS</span></div><h3>Enter the PDF password</h3><p>If a PDF is protected, enter its document password in Ledgerly’s password prompt.</p></article>
+                <article class="support-step"><div class="support-step-top"><span class="support-step-num">03</span><span class="support-step-code">REVIEW</span></div><h3>Check extracted transactions</h3><p>Review and edit dates, descriptions, credits, debits, balances, and any validation issues. OCR results need careful review.</p></article>
+                <article class="support-step"><div class="support-step-top"><span class="support-step-num">04</span><span class="support-step-code">EXPORT</span></div><h3>Download your report</h3><p>Save the Excel workbook or print the available result tables.</p></article>
+              </div>
+            </section>
+            <section class="support-section" id="faq" aria-labelledby="support-faq-title">
+              <div class="support-section-head"><span class="support-section-number">02</span><h2 id="support-faq-title">Frequently asked <em>questions</em></h2><span class="support-section-rule"></span><span class="support-section-meta">{len(faqs)} topics</span></div>
+              <div class="support-faq" id="support-faq-list">{faq_markup}<p class="support-empty" id="support-faq-empty" hidden>No matching FAQ topics. Try another search.</p></div>
+            </section>
+            <section class="support-section" id="troubleshooting" aria-labelledby="support-troubleshooting-title">
+              <div class="support-section-head"><span class="support-section-number">03</span><h2 id="support-troubleshooting-title"><em>Troubleshooting</em></h2><span class="support-section-rule"></span><span class="support-section-meta">5 common issues</span></div>
+              <p class="support-section-intro">Try these quick checks before contacting support.</p>
+              <div class="support-troubles" id="support-troubles">
+                <article class="support-trouble"><span class="support-error-tag">ERR_01</span><div><h3>Upload unsuccessful</h3><p>Use a PDF, XLSX, XLS, or CSV file no larger than 20 MB, and retry the upload.</p></div></article>
+                <article class="support-trouble"><span class="support-error-tag">ERR_02</span><div><h3>Password was rejected</h3><p>Confirm the PDF’s document password. Banking PINs, online banking passwords, and OTPs are not document passwords.</p></div></article>
+                <article class="support-trouble"><span class="support-error-tag">ERR_03</span><div><h3>No readable transactions found</h3><p>Check that the statement is legible and its pages are upright. For a scan, try a clearer copy or an Excel/CSV export.</p></div></article>
+                <article class="support-trouble"><span class="support-error-tag">ERR_04</span><div><h3>Processing is taking longer</h3><p>Large or scanned statements can take longer. Keep the processing page open and allow the job to finish.</p></div></article>
+                <article class="support-trouble"><span class="support-error-tag">ERR_05</span><div><h3>A transaction looks wrong or is missing</h3><p>Compare the output with the original statement, edit extracted rows on the results page, then save to refresh validation and totals.</p></div></article>
+              </div>
+              <p class="support-empty" id="support-troubles-empty" hidden>No matching troubleshooting topics. Try another search.</p>
+            </section>
+            <section class="support-section" id="contact" aria-labelledby="support-contact-title">
+              <div class="support-section-head"><span class="support-section-number">04</span><h2 id="support-contact-title">Contact <em>support</em></h2><span class="support-section-rule"></span><span class="support-section-meta">Direct channels</span></div>
+              <p class="support-contact-intro">For help with an upload or report, contact support using one of these channels.</p>
+              <div class="support-contacts">
+                <article class="support-contact-card"><div><div class="support-contact-label">Phone / WhatsApp</div><div class="support-contact-value">+254 705 809 412</div></div><div class="support-contact-actions"><a class="support-action" href="https://wa.me/254705809412" target="_blank" rel="noopener noreferrer">Open WhatsApp</a><button class="support-action ghost" type="button" data-copy="+254 705 809 412">Copy number</button></div></article>
+                <article class="support-contact-card"><div><div class="support-contact-label">General support</div><div class="support-contact-value">osale.leslie01@gmail.com</div></div><div class="support-contact-actions"><a class="support-action" href="mailto:osale.leslie01@gmail.com?subject=Ledgerly%20Support%20Request">Email support</a><button class="support-action ghost" type="button" data-copy="osale.leslie01@gmail.com">Copy email</button></div></article>
+                <article class="support-contact-card"><div><div class="support-contact-label">Management / business enquiries</div><div class="support-contact-value">managingdirector@starkvilleadventures.co.ke</div></div><div class="support-contact-actions"><a class="support-action" href="mailto:managingdirector@starkvilleadventures.co.ke?subject=Ledgerly%20Business%20Enquiry">Email management</a><button class="support-action ghost" type="button" data-copy="managingdirector@starkvilleadventures.co.ke">Copy email</button></div></article>
+              </div>
+              <p class="support-feedback" id="support-copy-status" role="status" aria-live="polite"></p>
+              <form class="support-report" id="support-report" novalidate>
+                <div class="support-report-head"><strong>Prepare a support request</strong><span>Upload · extraction · missing rows</span></div>
+                <div class="support-report-body">
+                  <div class="support-field"><label for="support-email">Your email</label><input id="support-email" name="email" type="email" placeholder="you@example.com" autocomplete="email" required></div>
+                  <div class="support-field"><label for="support-issue-type">Issue type</label><select id="support-issue-type" name="issue_type"><option>Upload failure</option><option>PDF password issue</option><option>OCR or extraction error</option><option>Missing transactions</option><option>Processing takes too long</option><option>Other</option></select></div>
+                  <div class="support-field"><label for="support-message">Describe the issue</label><textarea id="support-message" name="message" placeholder="What happened? Include the file type and processing stage if relevant." required></textarea></div>
+                  <div class="support-form-foot"><button class="support-action" type="submit">Open email draft →</button><span class="support-form-note">This opens your email app; it does not send a report directly. Never include a banking PIN, password, OTP, or statement password.</span></div>
+                  <p class="support-feedback" id="support-report-status" role="status" aria-live="polite"></p>
+                </div>
+              </form>
+            </section>
+            <section class="support-section support-security" id="security" aria-labelledby="support-security-title">
+              <span class="support-security-badge">Important security notice</span>
+              <h2 id="support-security-title">Protect your banking credentials</h2>
+              <p>Never share your banking PIN, online banking password, OTP, or other banking authentication credentials with anyone.</p>
+              <p>Only enter a <strong>PDF document password</strong> in Ledgerly’s password prompt when processing a protected statement. Do not email or send a statement password, banking credentials, or an unredacted statement through ordinary support channels.</p>
+            </section>
+            <section class="support-closing" aria-labelledby="support-closing-title"><span class="support-closing-kicker">// End of support guide</span><h2 id="support-closing-title">Making financial data <em>work smarter.</em></h2><a class="support-action" href="#support-top">↑ Back to top</a></section>
+            <footer class="support-footer"><span>© 2026 Ledgerly — support centre</span><span class="support-footer-signature">// SUPPORT :: LEDGERLY</span></footer>
+          </div>
+        </div>
+      </div>
+      <script>
+        (() => {{
+          const search = document.getElementById('support-search');
+          const searchStatus = document.getElementById('support-search-status');
+          const faqItems = [...document.querySelectorAll('.support-faq-item')];
+          const troubleItems = [...document.querySelectorAll('.support-trouble')];
+          const faqEmpty = document.getElementById('support-faq-empty');
+          const troubleEmpty = document.getElementById('support-troubles-empty');
+
+          search.addEventListener('input', () => {{
+            const query = search.value.trim().toLocaleLowerCase();
+            let faqCount = 0;
+            let troubleCount = 0;
+            for (const item of faqItems) {{
+              const matches = !query || item.textContent.toLocaleLowerCase().includes(query);
+              item.hidden = !matches;
+              if (!matches) {{
+                const button = item.querySelector('.support-faq-question');
+                button.setAttribute('aria-expanded', 'false');
+                item.querySelector('.support-faq-answer').hidden = true;
+              }} else if (query) {{
+                faqCount += 1;
+              }}
+            }}
+            for (const item of troubleItems) {{
+              const matches = !query || item.textContent.toLocaleLowerCase().includes(query);
+              item.hidden = !matches;
+              if (matches && query) troubleCount += 1;
+            }}
+            faqEmpty.hidden = faqCount > 0 || !query;
+            troubleEmpty.hidden = troubleCount > 0 || !query;
+            searchStatus.textContent = query
+              ? `Found ${{faqCount + troubleCount}} match${{faqCount + troubleCount === 1 ? '' : 'es'}} — FAQ: ${{faqCount}} · troubleshooting: ${{troubleCount}}`
+              : 'Search FAQs and troubleshooting · press Esc to clear';
+          }});
+          search.addEventListener('keydown', event => {{
+            if (event.key === 'Escape') {{
+              search.value = '';
+              search.dispatchEvent(new Event('input'));
+              search.blur();
+            }}
+          }});
+
+          for (const button of document.querySelectorAll('.support-faq-question')) {{
+            button.addEventListener('click', () => {{
+              const answer = document.getElementById(button.getAttribute('aria-controls'));
+              const opening = button.getAttribute('aria-expanded') !== 'true';
+              for (const other of document.querySelectorAll('.support-faq-question')) {{
+                other.setAttribute('aria-expanded', 'false');
+                document.getElementById(other.getAttribute('aria-controls')).hidden = true;
+              }}
+              button.setAttribute('aria-expanded', String(opening));
+              answer.hidden = !opening;
+            }});
+          }}
+
+          const copyStatus = document.getElementById('support-copy-status');
+          for (const button of document.querySelectorAll('[data-copy]')) {{
+            button.addEventListener('click', async () => {{
+              try {{
+                if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable in this browser.');
+                await navigator.clipboard.writeText(button.dataset.copy);
+                copyStatus.textContent = 'Copied to clipboard.';
+              }} catch (error) {{
+                copyStatus.textContent = 'Could not copy automatically. Select and copy the contact details above.';
+                console.error('Unable to copy support contact:', error);
+              }}
+            }});
+          }}
+
+          document.getElementById('support-report').addEventListener('submit', event => {{
+            event.preventDefault();
+            const form = event.currentTarget;
+            const email = document.getElementById('support-email');
+            const message = document.getElementById('support-message');
+            if (!email.value.trim() || !email.validity.valid || !message.value.trim()) {{
+              form.reportValidity();
+              document.getElementById('support-report-status').textContent = 'Enter a valid email address and describe the issue.';
+              return;
+            }}
+            const issue = document.getElementById('support-issue-type').value;
+            const subject = encodeURIComponent(`Ledgerly support: ${{issue}}`);
+            const body = encodeURIComponent(`Reply to: ${{email.value.trim()}}\\nIssue type: ${{issue}}\\n\\n${{message.value.trim()}}`);
+            document.getElementById('support-report-status').textContent = 'Opening your email app. The request is not sent until you review and send the draft.';
+            window.location.href = `mailto:osale.leslie01@gmail.com?subject=${{subject}}&body=${{body}}`;
+          }});
+
+          const clock = document.getElementById('support-clock');
+          const updateClock = () => {{
+            clock.textContent = new Intl.DateTimeFormat('en-GB', {{
+              timeZone: 'Africa/Nairobi',
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+              hourCycle: 'h23'
+            }}).format(new Date()) + ' EAT';
+          }};
+          updateClock();
+          window.setInterval(updateClock, 1000);
+        }})();
+      </script>
+    """)
 
 
 @app.get("/upload", response_class=HTMLResponse)
@@ -2081,16 +2583,132 @@ def _correct_directions_from_balances(txns):
         txn['debit'] = abs(amount) if delta < 0 else None
 
 
+def _create_ocr_engine():
+    try:
+        import pypdfium2 as pdfium
+        from rapidocr import RapidOCR
+        from rapidocr.utils.typings import EngineType, LangDet, LangRec, ModelType
+    except ImportError as exc:
+        raise RuntimeError(
+            'OCR dependencies are unavailable. Install the packages in requirements.txt.'
+        ) from exc
+
+    engine = RapidOCR(params={
+        'Global.use_cls': False,
+        'Global.return_word_box': True,
+        'Det.lang_type': LangDet.EN,
+        'Det.model_type': ModelType.TINY,
+        'Det.engine_type': EngineType.ONNXRUNTIME,
+        'Rec.lang_type': LangRec.EN,
+        'Rec.model_type': ModelType.TINY,
+        'Rec.engine_type': EngineType.ONNXRUNTIME,
+        'EngineConfig.onnxruntime.intra_op_num_threads': min(4, os.cpu_count() or 1),
+        'EngineConfig.onnxruntime.inter_op_num_threads': 1,
+    })
+    return pdfium, engine
+
+
+def _ocr_pdf_page(page, engine) -> list:
+    width, height = page.get_size()
+    if width <= 0 or height <= 0:
+        raise ValueError('Cannot OCR a PDF page with invalid dimensions.')
+    scale = min(
+        OCR_RENDER_DPI / 72,
+        OCR_MAX_PAGE_DIMENSION / max(width, height),
+    )
+    bitmap = page.render(scale=scale)
+    try:
+        result = engine(
+            bitmap.to_numpy(),
+            use_cls=False,
+            return_word_box=True,
+        )
+        if result is None:
+            return []
+        words = []
+        word_results = result.word_results or ()
+        boxes = result.boxes or ()
+        for line_index, text in enumerate(result.txts or ()):
+            line_words = word_results[line_index] if line_index < len(word_results) else ()
+            if line_words:
+                for word_text, _, polygon in line_words:
+                    text_value = str(word_text).strip()
+                    if not text_value:
+                        continue
+                    x_positions = [point[0] for point in polygon]
+                    y_positions = [point[1] for point in polygon]
+                    words.append({
+                        'text': text_value,
+                        'x0': min(x_positions) / scale,
+                        'x1': max(x_positions) / scale,
+                        'top': min(y_positions) / scale,
+                        'bottom': max(y_positions) / scale,
+                    })
+                continue
+
+            text_value = str(text).strip()
+            if not text_value:
+                continue
+            if line_index >= len(boxes):
+                continue
+            polygon = boxes[line_index]
+            x_positions = [point[0] for point in polygon]
+            y_positions = [point[1] for point in polygon]
+            words.append({
+                'text': text_value,
+                'x0': min(x_positions) / scale,
+                'x1': max(x_positions) / scale,
+                'top': min(y_positions) / scale,
+                'bottom': max(y_positions) / scale,
+            })
+        return words
+    finally:
+        bitmap.close()
+
+
 def _extract_pdf_rows(pdf_path: str, progress_callback=None) -> list:
     txns = []
     with pdfplumber.open(pdf_path) as pdf:
         page_words = []
-        total_pages = max(1, len(pdf.pages))
-        for page_number, page in enumerate(pdf.pages, start=1):
-            page_words.append(page.extract_words(use_text_flow=False, keep_blank_chars=False))
-            if progress_callback:
-                percent = 5 + int(page_number * 45 / total_pages)
-                progress_callback('extracting', percent, f'Reading PDF page {page_number} of {total_pages}…')
+        pages = pdf.pages
+        total_pages = max(1, len(pages))
+        pdfium_module = None
+        pdfium_document = None
+        ocr_engine = None
+        ocr_page_count = 0
+        try:
+            for page_number, page in enumerate(pages, start=1):
+                page_was_ocr = False
+                try:
+                    words = page.extract_words(use_text_flow=False, keep_blank_chars=False)
+                    if not words:
+                        if pdfium_document is None:
+                            pdfium_module, ocr_engine = _create_ocr_engine()
+                            pdfium_document = pdfium_module.PdfDocument(pdf_path)
+                        ocr_page = pdfium_document[page_number - 1]
+                        try:
+                            words = _ocr_pdf_page(ocr_page, ocr_engine)
+                        finally:
+                            ocr_page.close()
+                        ocr_page_count += 1
+                        page_was_ocr = True
+                    page_words.append(words)
+                finally:
+                    page.close()
+                if progress_callback:
+                    percent = 5 + int(page_number * 45 / total_pages)
+                    message = (
+                        f'Recognizing text on scanned page {page_number} of {total_pages}…'
+                        if page_was_ocr
+                        else f'Reading PDF page {page_number} of {total_pages}…'
+                    )
+                    progress_callback('extracting', percent, message)
+        finally:
+            if pdfium_document is not None:
+                pdfium_document.close()
+
+        if ocr_page_count:
+            logger.info("OCR processed %d scanned PDF page(s)", ocr_page_count)
         column_headers, column_header_top = _find_pdf_column_headers(page_words)
 
         columnar_statement = all(label in column_headers for label in ('debit', 'credit', 'balance'))
@@ -2330,11 +2948,11 @@ def _extract_pdf_rows(pdf_path: str, progress_callback=None) -> list:
                     'source_row': f'p{pno}',
                 })
         if not txns:
-            has_selectable_text = any(page.extract_text() for page in pdf.pages)
+            has_selectable_text = any(page_words)
             if not has_selectable_text:
                 raise ValueError(
-                    'This PDF has no selectable text and may be scanned/image-only. '
-                    'OCR is not enabled; upload a text-based PDF or an Excel/CSV export.'
+                    'No readable statement text was found, even after OCR. '
+                    'Check the scan quality and page orientation, or upload an Excel/CSV export.'
                 )
     return txns
 
@@ -2680,6 +3298,7 @@ def _build_workbook(txns, months, issues, out_path, source_filename='statement')
 
 def _process(job_id: str, file_path: str, workdir: str):
     current_stage = 'extracting'
+    processing_started = time.perf_counter()
     original_filename = _jobs.get(job_id, {}).get('original_filename', 'statement')
     try:
         _set_job_progress(job_id, current_stage, 2, 'Starting statement extraction…')
@@ -2692,9 +3311,10 @@ def _process(job_id: str, file_path: str, workdir: str):
             _set_job_progress(job_id, current_stage, 20, 'Reading spreadsheet rows…')
             txns = _extract_excel_rows(file_path)
         logger.info(
-            "Extracted %d transactions from %s",
+            "Extracted %d transactions from %s in %.2f seconds",
             len(txns),
             original_filename,
+            time.perf_counter() - processing_started,
         )
         if not txns:
             raise ValueError('No transactions could be extracted from this file. Check that it contains readable statement rows.')
