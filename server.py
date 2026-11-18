@@ -18,6 +18,7 @@ from decimal import Decimal, InvalidOperation
 
 import pdfplumber
 import pikepdf
+import pypdfium2 as pdfium
 from cachetools import TTLCache
 from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -127,6 +128,8 @@ def _header_fields(words):
         for start in range(len(words) - width + 1):
             label = ' '.join(word['text'] for word in words[start:start + width])
             canonical = _CANONICAL_HEADERS.get(_normalize_pdf_header(label))
+            if canonical is None and _normalize_pdf_header(label) == 'value':
+                canonical = 'value_date'
             if canonical and (canonical not in fields or canonical == 'balance'):
                 fields[canonical] = (
                     words[start]['x0'] + words[start + width - 1]['x1']
@@ -149,6 +152,21 @@ def _pdf_word_rows(words, tolerance=3):
     if current:
         rows.append(sorted(current, key=lambda item: item['x0']))
     return rows
+
+
+def _pdf_footer_word_ids(words):
+    footer_pattern = re.compile(
+        r'\b(?:balance brought forward|opening balance|closing balance|disclaimer|'
+        r'balance at period|computer generated statement|totals?)\b|'
+        r'\bpage\s+\d+\s+of\s+\d+\b',
+        re.IGNORECASE,
+    )
+    return {
+        id(word)
+        for row in _pdf_word_rows(words)
+        if footer_pattern.search(' '.join(word['text'] for word in row))
+        for word in row
+    }
 
 
 def _find_pdf_column_headers(page_words):
@@ -478,6 +496,19 @@ BASE_HTML = """<!doctype html>
   @supports not (backdrop-filter:blur(1px)) {{ dialog {{ background:rgba(246,250,247,.98); }} }}
   @media (max-width:480px) {{ dialog form {{ padding:22px; }} }}
   @media (prefers-reduced-motion:reduce) {{ dialog[open] {{ animation:none; }} }}
+  .welcome-dialog {{ width:min(760px,calc(100% - 28px)); max-width:calc(100% - 28px); max-height:calc(100dvh - 28px); overflow:auto; padding:0; border:1px solid rgba(84,228,224,.36); border-radius:20px; color:#e7f0fa; background:linear-gradient(145deg,rgba(17,28,44,.94),rgba(7,12,20,.96)); box-shadow:0 30px 100px rgba(0,0,0,.62),0 0 42px rgba(84,228,224,.1),inset 0 1px 0 rgba(255,255,255,.1); backdrop-filter:blur(24px) saturate(145%); -webkit-backdrop-filter:blur(24px) saturate(145%); }}
+  .welcome-dialog::backdrop {{ background:rgba(3,8,15,.78); backdrop-filter:blur(9px) saturate(120%); }}
+  .welcome-dialog[open] {{ animation:modal-appear .24s cubic-bezier(.2,.8,.2,1) both; }}
+  .welcome-dialog form {{ display:grid; justify-items:center; gap:0; padding:12px; }}
+  .welcome-dialog picture {{ display:block; width:100%; }}
+  .welcome-dialog img {{ display:block; width:100%; max-height:calc(100dvh - 112px); object-fit:contain; border-radius:12px; }}
+  .welcome-dialog-actions {{ display:flex; justify-content:flex-end; width:100%; gap:10px; padding:12px 4px 2px; }}
+  .welcome-dialog-actions .btn.secondary {{ color:#bdcad9; background:rgba(17,28,44,.8); border-color:rgba(127,179,211,.24); }}
+  .welcome-dialog-actions .btn.secondary:hover {{ color:#54e4e0; border-color:rgba(84,228,224,.4); }}
+  @media (max-width:700px) {{ .welcome-dialog {{ width:min(455px,calc(100% - 20px)); max-width:calc(100% - 20px); max-height:calc(100dvh - 20px); border-radius:16px; }} .welcome-dialog form {{ padding:9px; }} .welcome-dialog img {{ max-height:calc(100dvh - 88px); border-radius:10px; }} .welcome-dialog-actions {{ padding:9px 2px 1px; }} }}
+  @media (max-height:520px) {{ .welcome-dialog img {{ max-height:calc(100dvh - 94px); }} .welcome-dialog form {{ padding:8px; }} }}
+  @media (prefers-reduced-motion:reduce) {{ .welcome-dialog[open] {{ animation:none; }} }}
+  .visually-hidden {{ position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }}
     .transaction-disclosure {{ margin-top:28px; }}
     .transaction-disclosure summary {{ display:flex; align-items:center; justify-content:space-between; gap:16px; padding:14px 16px; border:1px solid var(--line); border-radius:12px; background:#fff; cursor:pointer; list-style:none; box-shadow:var(--shadow); }}
     .transaction-disclosure summary::-webkit-details-marker {{ display:none; }}
@@ -620,6 +651,20 @@ BASE_HTML = """<!doctype html>
     <div class="sidebar-credit">Developed by Leslie<br>2026</div>
 </aside>
 <main>{body}</main>
+<dialog class="welcome-dialog" id="first-entry-dialog" aria-labelledby="first-entry-title" aria-describedby="first-entry-description">
+  <h2 id="first-entry-title" class="visually-hidden">Welcome to Ledgerly</h2>
+  <p id="first-entry-description" class="visually-hidden">A Ledgerly introduction is shown for your screen size. Skip or continue to the app.</p>
+  <form method="dialog">
+    <picture>
+      <source media="(max-width: 700px)" srcset="https://res.cloudinary.com/zjd5apys/image/upload/v1794724405/phone.png">
+      <img src="https://res.cloudinary.com/zjd5apys/image/upload/v1794724407/pc.png" alt="Welcome to Ledgerly">
+    </picture>
+    <div class="welcome-dialog-actions">
+      <button class="btn secondary" type="submit" value="skip">Skip</button>
+      <button class="btn" type="submit" value="continue">Continue</button>
+    </div>
+  </form>
+</dialog>
 <script>
     (() => {{
         const loader = document.getElementById('page-loader');
@@ -639,6 +684,28 @@ BASE_HTML = """<!doctype html>
         window.hidePageLoader = hidePageLoader;
         window.addEventListener('load', hidePageLoader, {{ once: true }});
         window.addEventListener('pageshow', hidePageLoader);
+        const welcomeDialog = document.getElementById('first-entry-dialog');
+        const welcomeDismissalKey = 'ledgerly:first-entry-intro-dismissed';
+        let welcomeWasDismissed = false;
+        try {{
+            welcomeWasDismissed = window.localStorage.getItem(welcomeDismissalKey) === '1';
+        }} catch (error) {{
+            console.warn('Could not read the welcome prompt preference:', error);
+        }}
+        if (welcomeDialog && !welcomeWasDismissed) {{
+            welcomeDialog.addEventListener('close', () => {{
+                try {{
+                    window.localStorage.setItem(welcomeDismissalKey, '1');
+                }} catch (error) {{
+                    console.warn('Could not save the welcome prompt preference:', error);
+                }}
+            }}, {{ once: true }});
+            window.addEventListener('load', () => {{
+                window.setTimeout(() => {{
+                    if (!welcomeDialog.open) welcomeDialog.showModal();
+                }}, 520);
+            }}, {{ once: true }});
+        }}
                 const menuToggle = document.getElementById('menu-toggle');
                 menuToggle?.addEventListener('click', () => {{
                     const isOpen = document.body.classList.toggle('menu-open');
@@ -2092,12 +2159,14 @@ def _normalize_txn_date(value):
     value = str(value).strip()
     if re.match(r'^\d{4}-\d{2}-\d{2}$', value):
         return value
-    if re.match(r'^\d{2}[/-]\d{2}[/-]\d{4}$', value):
-        d, m, y = re.split(r'[/-]', value)
-        return f'{y}-{m.zfill(2)}-{d.zfill(2)}'
-    if re.match(r'^\d{2}[/-]\d{2}[/-]\d{2}$', value):
-        d, m, y = re.split(r'[/-]', value)
-        return f'20{y}-{m.zfill(2)}-{d.zfill(2)}'
+    numeric_date = re.fullmatch(r'(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})', value)
+    if numeric_date:
+        day, month, year = numeric_date.groups()
+        year = f'20{year}' if len(year) == 2 else year
+        try:
+            return datetime(int(year), int(month), int(day)).strftime('%Y-%m-%d')
+        except ValueError:
+            return value
     if re.match(r'^\d{1,2}/[A-Za-z]{3}/\d{4}$', value):
         return datetime.strptime(value.title(), '%d/%b/%Y').strftime('%Y-%m-%d')
     if re.match(r'^\d{1,2}-[A-Za-z]{3}-\d{4}$', value):
@@ -2303,17 +2372,8 @@ def _extract_wrapped_pdf_page(words, headers, page_number):
         group_start = bisect_left(top_positions, max(0, top - 2))
         group_end = bisect_left(top_positions, bottom - 2)
         group = ordered_words[group_start:group_end]
-        footer_tops = {
-            row[0]['top']
-            for row in _pdf_word_rows(group)
-            if re.search(
-                r'\b(?:disclaimer|balance at period|computer generated statement|total)\b|'
-                r'\bpage\s+\d+\s+of\s+\d+\b',
-                ' '.join(word['text'] for word in row),
-                re.IGNORECASE,
-            )
-        }
-        group = [word for word in group if word['top'] not in footer_tops]
+        footer_word_ids = _pdf_footer_word_ids(group)
+        group = [word for word in group if id(word) not in footer_word_ids]
         values = {name: [] for name in amount_columns}
         description_parts = []
         reference_parts = []
@@ -2495,20 +2555,11 @@ def _extract_split_date_pdf_page(words, headers, page_number, header_top=None):
         group_start = bisect_left(top_positions, max(0, top - 2))
         group_end = bisect_left(top_positions, bottom - 2)
         group = ordered_words[group_start:group_end]
-        footer_tops = {
-            row[0]['top']
-            for row in _pdf_word_rows(group)
-            if re.search(
-                r'\b(?:disclaimer|balance at period|computer generated statement|total)\b|'
-                r'\bpage\s+\d+\s+of\s+\d+\b',
-                ' '.join(word['text'] for word in row),
-                re.IGNORECASE,
-            )
-        }
+        footer_word_ids = _pdf_footer_word_ids(group)
         values = {name: [] for name in amount_columns}
         description_parts = []
         for word in group:
-            if word['top'] in footer_tops:
+            if id(word) in footer_word_ids:
                 continue
             center = (word['x0'] + word['x1']) / 2
             if (
@@ -2666,154 +2717,163 @@ def _ocr_pdf_page(page, engine) -> list:
         bitmap.close()
 
 
+def _extract_pdfium_page_words(page) -> list:
+    page_height = page.get_size()[1]
+    text_page = page.get_textpage()
+    try:
+        text = text_page.get_text_range()
+        character_count = text_page.count_chars()
+        characters = (
+            text
+            if len(text) == character_count
+            else ''.join(
+                text_page.get_text_range(index=index, count=1)
+                for index in range(character_count)
+            )
+        )
+        words = []
+        current_text = []
+        current_bounds = None
+
+        def finish_word():
+            nonlocal current_text, current_bounds
+            if current_text and current_bounds:
+                left, top, right, bottom = current_bounds
+                words.append({
+                    'text': ''.join(current_text),
+                    'x0': left,
+                    'x1': right,
+                    'top': top,
+                    'bottom': bottom,
+                })
+            current_text = []
+            current_bounds = None
+
+        for index, character in enumerate(characters):
+            if character.isspace():
+                finish_word()
+                continue
+            char_box = text_page.get_charbox(index)
+            if not char_box:
+                finish_word()
+                continue
+            left, bottom, right, top = char_box
+            char_bounds = (left, page_height - top, right, page_height - bottom)
+            if current_bounds:
+                gap = char_bounds[0] - current_bounds[2]
+                overlap = min(current_bounds[3], char_bounds[3]) - max(current_bounds[1], char_bounds[1])
+                min_height = min(
+                    current_bounds[3] - current_bounds[1],
+                    char_bounds[3] - char_bounds[1],
+                )
+                if overlap < min_height * 0.35 or gap > max(2.5, min_height * 0.65):
+                    finish_word()
+            if current_bounds:
+                current_text.append(character)
+                current_bounds = (
+                    min(current_bounds[0], char_bounds[0]),
+                    min(current_bounds[1], char_bounds[1]),
+                    max(current_bounds[2], char_bounds[2]),
+                    max(current_bounds[3], char_bounds[3]),
+                )
+            else:
+                current_text = [character]
+                current_bounds = char_bounds
+        finish_word()
+        return words
+    finally:
+        text_page.close()
+
+
+def _extract_pdfplumber_page_words(pdf, page_number: int) -> list:
+    page = pdf.pages[page_number - 1]
+    try:
+        return page.extract_words(use_text_flow=False, keep_blank_chars=False)
+    finally:
+        page.close()
+
+
 def _extract_pdf_rows(pdf_path: str, progress_callback=None) -> list:
     txns = []
-    with pdfplumber.open(pdf_path) as pdf:
-        page_words = []
-        pages = pdf.pages
-        total_pages = max(1, len(pages))
-        pdfium_module = None
-        pdfium_document = None
-        ocr_engine = None
-        ocr_page_count = 0
-        try:
-            for page_number, page in enumerate(pages, start=1):
-                page_was_ocr = False
-                try:
-                    words = page.extract_words(use_text_flow=False, keep_blank_chars=False)
-                    if not words:
-                        if pdfium_document is None:
-                            pdfium_module, ocr_engine = _create_ocr_engine()
-                            pdfium_document = pdfium_module.PdfDocument(pdf_path)
-                        ocr_page = pdfium_document[page_number - 1]
-                        try:
-                            words = _ocr_pdf_page(ocr_page, ocr_engine)
-                        finally:
-                            ocr_page.close()
-                        ocr_page_count += 1
-                        page_was_ocr = True
-                    page_words.append(words)
-                finally:
-                    page.close()
-                if progress_callback:
-                    percent = 5 + int(page_number * 45 / total_pages)
-                    message = (
-                        f'Recognizing text on scanned page {page_number} of {total_pages}…'
-                        if page_was_ocr
-                        else f'Reading PDF page {page_number} of {total_pages}…'
-                    )
-                    progress_callback('extracting', percent, message)
-        finally:
-            if pdfium_document is not None:
-                pdfium_document.close()
-
-        if ocr_page_count:
-            logger.info("OCR processed %d scanned PDF page(s)", ocr_page_count)
-        column_headers, column_header_top = _find_pdf_column_headers(page_words)
-
-        columnar_statement = all(label in column_headers for label in ('debit', 'credit', 'balance'))
-
-        if columnar_statement:
-            wrapped_rows = []
-            for pno, words in enumerate(page_words, start=1):
-                if column_header_top < 180 and pno == 1:
-                    continue
-                if _has_split_pdf_date(words, column_headers['transaction_date']):
-                    page_rows = _extract_split_date_pdf_page(
-                        words,
-                        column_headers,
-                        pno,
-                        column_header_top,
-                    )
-                else:
-                    page_rows = _extract_wrapped_pdf_page(words, column_headers, pno)
-                wrapped_rows.extend(
-                    row for row in page_rows
-                    if row.get('credit') is not None or row.get('debit') is not None
+    page_words = []
+    pdfium_document = pdfium.PdfDocument(pdf_path)
+    total_pages = max(1, len(pdfium_document))
+    pdfplumber_document = None
+    ocr_engine = None
+    ocr_page_count = 0
+    ocr_pages = set()
+    try:
+        for page_number in range(1, len(pdfium_document) + 1):
+            page = pdfium_document[page_number - 1]
+            page_was_ocr = False
+            try:
+                words = _extract_pdfium_page_words(page)
+                if not words:
+                    if pdfplumber_document is None:
+                        pdfplumber_document = pdfplumber.open(pdf_path)
+                    words = _extract_pdfplumber_page_words(pdfplumber_document, page_number)
+                if not words:
+                    if ocr_engine is None:
+                        _, ocr_engine = _create_ocr_engine()
+                    words = _ocr_pdf_page(page, ocr_engine)
+                    ocr_page_count += 1
+                    page_was_ocr = True
+                    ocr_pages.add(page_number - 1)
+                page_words.append(words)
+            finally:
+                page.close()
+            if progress_callback:
+                percent = 5 + int(page_number * 45 / total_pages)
+                message = (
+                    f'Recognizing text on scanned page {page_number} of {total_pages}…'
+                    if page_was_ocr
+                    else f'Reading PDF page {page_number} of {total_pages}…'
                 )
-                if progress_callback:
-                    percent = 50 + int(pno * 40 / total_pages)
-                    progress_callback('extracting', percent, f'Extracting transactions from page {pno} of {total_pages}…')
-            if wrapped_rows and any(txn.get('credit') is not None or txn.get('debit') is not None for txn in wrapped_rows):
-                _correct_directions_from_balances(wrapped_rows)
-                return wrapped_rows
-            if column_header_top < 180:
-                pending_description = []
-                for pno, words in enumerate(page_words, start=1):
-                    words.sort(key=lambda word: (word['top'], word['x0']))
-                    rows, current, current_top = [], [], None
-                    for word in words:
-                        if current_top is None or abs(word['top'] - current_top) <= 2:
-                            current.append(word)
-                            current_top = word['top'] if current_top is None else (current_top + word['top']) / 2
-                        else:
-                            rows.append(current)
-                            current = [word]
-                            current_top = word['top']
-                    if current:
-                        rows.append(current)
-                    for row in rows:
-                        row.sort(key=lambda word: word['x0'])
-                        if row[0]['top'] < 130 or row[0]['top'] > 790:
-                            continue
-                        parts = [word['text'] for word in row]
-                        date_words = [word for word in row if word['x0'] < 120 and re.fullmatch(r'\d{1,2}[/-]\d{1,2}[/-]\d{2,4}', word['text'])]
-                        if len(date_words) >= 2:
-                            description = [word['text'] for word in row if 120 <= word['x0'] < 380 and _clean_numeric_token(word['text']) is None]
-                            amounts = {'debit': None, 'credit': None, 'balance': None}
-                            debit_credit_cut = (column_headers['debit'] + column_headers['credit']) / 2
-                            credit_balance_cut = (column_headers['credit'] + column_headers['balance']) / 2
-                            for word in row:
-                                center = (word['x0'] + word['x1']) / 2
-                                amount = _clean_numeric_token(word['text'])
-                                if amount is None or center < column_headers['debit'] - 25:
-                                    continue
-                                if center < debit_credit_cut:
-                                    amounts['debit'] = abs(amount)
-                                elif center < credit_balance_cut:
-                                    amounts['credit'] = abs(amount)
-                                else:
-                                    amounts['balance'] = amount
-                            txns.append({
-                                'txn_date': _normalize_txn_date(date_words[0]['text']),
-                                'description': ' '.join(pending_description + description).strip(),
-                                **amounts,
-                                'source_row': f'p{pno}',
-                            })
-                            pending_description = []
-                            continue
-                        row_text = ' '.join(parts)
-                        if any(marker in row_text.lower() for marker in ('opening balance', 'closing balance', 'disclaimer')) or re.search(r'\btotals?\b', row_text.lower()):
-                            continue
-                        narration = [word['text'] for word in row if 120 <= word['x0'] < 380 and _clean_numeric_token(word['text']) is None]
-                        narration_text = ' '.join(narration).strip()
-                        row_values = [word['text'] for word in row]
-                        if 'ON' in row_values and any(re.fullmatch(r'\d{10,12}', value) for value in row_values) and any(re.fullmatch(r'\d{14}', value) for value in row_values):
-                            continue
-                        if re.fullmatch(r'\d{10,}\s+ON\s+\d{14}', narration_text, re.IGNORECASE):
-                            continue
-                        if narration_text and not any(label in row_text.lower() for label in ('description', 'reference')):
-                            pending_description.extend(narration)
-                            continue
-                        if txns:
-                            debit_credit_cut = (column_headers['debit'] + column_headers['credit']) / 2
-                            credit_balance_cut = (column_headers['credit'] + column_headers['balance']) / 2
-                            amounts = {}
-                            for word in row:
-                                center = (word['x0'] + word['x1']) / 2
-                                amount = _clean_numeric_token(word['text'])
-                                if amount is None or center < column_headers['debit'] - 25:
-                                    continue
-                                if center < debit_credit_cut:
-                                    amounts['debit'] = abs(amount)
-                                elif center < credit_balance_cut:
-                                    amounts['credit'] = abs(amount)
-                                else:
-                                    amounts['balance'] = amount
-                            if len(amounts) >= 2:
-                                txns[-1].update(amounts)
-                return txns
+                progress_callback('extracting', percent, message)
+        column_headers, column_header_top = _find_pdf_column_headers(page_words)
+        if column_header_top is None or column_header_top >= 180:
+            if pdfplumber_document is None:
+                pdfplumber_document = pdfplumber.open(pdf_path)
+            for page_index in range(len(page_words)):
+                if page_index not in ocr_pages:
+                    page_words[page_index] = _extract_pdfplumber_page_words(
+                        pdfplumber_document,
+                        page_index + 1,
+                    )
+            column_headers, column_header_top = _find_pdf_column_headers(page_words)
+    finally:
+        pdfium_document.close()
+        if pdfplumber_document is not None:
+            pdfplumber_document.close()
 
+    if ocr_page_count:
+        logger.info("OCR processed %d scanned PDF page(s)", ocr_page_count)
+
+    columnar_statement = all(label in column_headers for label in ('debit', 'credit', 'balance'))
+
+    if columnar_statement:
+        wrapped_rows = []
+        for pno, words in enumerate(page_words, start=1):
+            if _has_split_pdf_date(words, column_headers['transaction_date']):
+                page_rows = _extract_split_date_pdf_page(
+                    words,
+                    column_headers,
+                    pno,
+                    column_header_top,
+                )
+            else:
+                page_rows = _extract_wrapped_pdf_page(words, column_headers, pno)
+            wrapped_rows.extend(
+                row for row in page_rows
+                if row.get('credit') is not None or row.get('debit') is not None
+            )
+            if progress_callback:
+                percent = 50 + int(pno * 40 / total_pages)
+                progress_callback('extracting', percent, f'Extracting transactions from page {pno} of {total_pages}…')
+        if wrapped_rows and any(txn.get('credit') is not None or txn.get('debit') is not None for txn in wrapped_rows):
+            _correct_directions_from_balances(wrapped_rows)
+            return wrapped_rows
+        if column_header_top < 180:
             pending_description = []
             for pno, words in enumerate(page_words, start=1):
                 words.sort(key=lambda word: (word['top'], word['x0']))
@@ -2828,24 +2888,14 @@ def _extract_pdf_rows(pdf_path: str, progress_callback=None) -> list:
                         current_top = word['top']
                 if current:
                     rows.append(current)
-
                 for row in rows:
                     row.sort(key=lambda word: word['x0'])
-                    if column_header_top < 180 and row[0]['top'] < 130:
+                    if row[0]['top'] < 130 or row[0]['top'] > 790:
                         continue
-                    row_text = ' '.join(word['text'] for word in row)
-                    row_lower = row_text.lower()
-                    date_words = []
-                    date_pattern = re.compile(r'\d{1,2}[-/][A-Za-z]{3}[-/]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}')
-                    for word in row:
-                        if word['x0'] >= 125:
-                            continue
-                        date_words.extend((word, match.group(0)) for match in date_pattern.finditer(word['text']))
+                    parts = [word['text'] for word in row]
+                    date_words = [word for word in row if word['x0'] < 120 and re.fullmatch(r'\d{1,2}[/-]\d{1,2}[/-]\d{2,4}', word['text'])]
                     if len(date_words) >= 2:
-                        description = [
-                            word['text'] for word in row
-                            if 120 <= word['x0'] < 380 and _clean_numeric_token(word['text']) is None
-                        ]
+                        description = [word['text'] for word in row if 120 <= word['x0'] < 380 and _clean_numeric_token(word['text']) is None]
                         amounts = {'debit': None, 'credit': None, 'balance': None}
                         debit_credit_cut = (column_headers['debit'] + column_headers['credit']) / 2
                         credit_balance_cut = (column_headers['credit'] + column_headers['balance']) / 2
@@ -2860,41 +2910,27 @@ def _extract_pdf_rows(pdf_path: str, progress_callback=None) -> list:
                                 amounts['credit'] = abs(amount)
                             else:
                                 amounts['balance'] = amount
-                        description_text = ' '.join(description).strip()
                         txns.append({
-                            'txn_date': _normalize_txn_date(date_words[0][1]),
-                            'description': description_text,
+                            'txn_date': _normalize_txn_date(date_words[0]['text']),
+                            'description': ' '.join(pending_description + description).strip(),
                             **amounts,
                             'source_row': f'p{pno}',
                         })
+                        pending_description = []
                         continue
-
-                    if any(marker in row_lower for marker in ('opening balance', 'closing balance', 'disclaimer')) or re.search(r'\btotals?\b', row_lower):
+                    row_text = ' '.join(parts)
+                    if any(marker in row_text.lower() for marker in ('opening balance', 'closing balance', 'disclaimer')) or re.search(r'\btotals?\b', row_text.lower()):
                         continue
-
-                    narration = [
-                        word['text'] for word in row
-                        if 120 <= word['x0'] < 380 and _clean_numeric_token(word['text']) is None
-                    ]
+                    narration = [word['text'] for word in row if 120 <= word['x0'] < 380 and _clean_numeric_token(word['text']) is None]
                     narration_text = ' '.join(narration).strip()
                     row_values = [word['text'] for word in row]
                     if 'ON' in row_values and any(re.fullmatch(r'\d{10,12}', value) for value in row_values) and any(re.fullmatch(r'\d{14}', value) for value in row_values):
                         continue
                     if re.fullmatch(r'\d{10,}\s+ON\s+\d{14}', narration_text, re.IGNORECASE):
                         continue
-                    if narration_text and not any(label in row_lower for label in ('description', 'reference', 'particulars')):
-                        if column_header_top >= 180 and txns:
-                            txns[-1]['description'] = (txns[-1]['description'] + ' ' + narration_text).strip()
-                            has_column_amount = any(
-                                _clean_numeric_token(word['text']) is not None
-                                and (word['x0'] + word['x1']) / 2 >= column_headers['debit'] - 25
-                                for word in row
-                            )
-                            if not has_column_amount:
-                                continue
-                        else:
-                            continue
-
+                    if narration_text and not any(label in row_text.lower() for label in ('description', 'reference')):
+                        pending_description.extend(narration)
+                        continue
                     if txns:
                         debit_credit_cut = (column_headers['debit'] + column_headers['credit']) / 2
                         credit_balance_cut = (column_headers['credit'] + column_headers['balance']) / 2
@@ -2914,46 +2950,146 @@ def _extract_pdf_rows(pdf_path: str, progress_callback=None) -> list:
                             txns[-1].update(amounts)
             return txns
 
+        pending_description = []
         for pno, words in enumerate(page_words, start=1):
-            if not words:
-                continue
-            words.sort(key=lambda w: (round(w['top'] / 3), w['x0']))
-            rows, current, cy = [], [], None
-            for w in words:
-                if cy is None or abs(w['top'] - cy) <= 3:
-                    current.append(w)
-                    cy = cy if cy is not None else w['top']
+            words.sort(key=lambda word: (word['top'], word['x0']))
+            rows, current, current_top = [], [], None
+            for word in words:
+                if current_top is None or abs(word['top'] - current_top) <= 2:
+                    current.append(word)
+                    current_top = word['top'] if current_top is None else (current_top + word['top']) / 2
                 else:
                     rows.append(current)
-                    current = [w]
-                    cy = w['top']
+                    current = [word]
+                    current_top = word['top']
             if current:
                 rows.append(current)
+
             for row in rows:
-                row.sort(key=lambda w: w['x0'])
-                parts = [w['text'] for w in row]
-                if not parts:
+                row.sort(key=lambda word: word['x0'])
+                if column_header_top < 180 and row[0]['top'] < 130:
                     continue
-                parsed = _parse_statement_row(parts)
-                if not parsed:
-                    if txns and parts:
-                        txns[-1]['description'] = (txns[-1].get('description', '') + ' ' + ' '.join(parts)).strip()
+                row_text = ' '.join(word['text'] for word in row)
+                row_lower = row_text.lower()
+                date_words = []
+                date_pattern = re.compile(r'\d{1,2}[-/][A-Za-z]{3}[-/]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}')
+                for word in row:
+                    if word['x0'] >= 125:
+                        continue
+                    date_words.extend((word, match.group(0)) for match in date_pattern.finditer(word['text']))
+                if len(date_words) >= 2:
+                    description = [
+                        word['text'] for word in row
+                        if 120 <= word['x0'] < 380 and _clean_numeric_token(word['text']) is None
+                    ]
+                    amounts = {'debit': None, 'credit': None, 'balance': None}
+                    debit_credit_cut = (column_headers['debit'] + column_headers['credit']) / 2
+                    credit_balance_cut = (column_headers['credit'] + column_headers['balance']) / 2
+                    for word in row:
+                        center = (word['x0'] + word['x1']) / 2
+                        amount = _clean_numeric_token(word['text'])
+                        if amount is None or center < column_headers['debit'] - 25:
+                            continue
+                        if center < debit_credit_cut:
+                            amounts['debit'] = abs(amount)
+                        elif center < credit_balance_cut:
+                            amounts['credit'] = abs(amount)
+                        else:
+                            amounts['balance'] = amount
+                    description_text = ' '.join(description).strip()
+                    txns.append({
+                        'txn_date': _normalize_txn_date(date_words[0][1]),
+                        'description': description_text,
+                        **amounts,
+                        'source_row': f'p{pno}',
+                    })
                     continue
-                txns.append({
-                    'txn_date': parsed['txn_date'],
-                    'description': parsed['description'],
-                    'credit': parsed['credit'],
-                    'debit': parsed['debit'],
-                    'balance': parsed['balance'],
-                    'source_row': f'p{pno}',
-                })
-        if not txns:
-            has_selectable_text = any(page_words)
-            if not has_selectable_text:
-                raise ValueError(
-                    'No readable statement text was found, even after OCR. '
-                    'Check the scan quality and page orientation, or upload an Excel/CSV export.'
-                )
+
+                if any(marker in row_lower for marker in ('opening balance', 'closing balance', 'disclaimer')) or re.search(r'\btotals?\b', row_lower):
+                    continue
+
+                narration = [
+                    word['text'] for word in row
+                    if 120 <= word['x0'] < 380 and _clean_numeric_token(word['text']) is None
+                ]
+                narration_text = ' '.join(narration).strip()
+                row_values = [word['text'] for word in row]
+                if 'ON' in row_values and any(re.fullmatch(r'\d{10,12}', value) for value in row_values) and any(re.fullmatch(r'\d{14}', value) for value in row_values):
+                    continue
+                if re.fullmatch(r'\d{10,}\s+ON\s+\d{14}', narration_text, re.IGNORECASE):
+                    continue
+                if narration_text and not any(label in row_lower for label in ('description', 'reference', 'particulars')):
+                    if column_header_top >= 180 and txns:
+                        txns[-1]['description'] = (txns[-1]['description'] + ' ' + narration_text).strip()
+                        has_column_amount = any(
+                            _clean_numeric_token(word['text']) is not None
+                            and (word['x0'] + word['x1']) / 2 >= column_headers['debit'] - 25
+                            for word in row
+                        )
+                        if not has_column_amount:
+                            continue
+                    else:
+                        continue
+
+                if txns:
+                    debit_credit_cut = (column_headers['debit'] + column_headers['credit']) / 2
+                    credit_balance_cut = (column_headers['credit'] + column_headers['balance']) / 2
+                    amounts = {}
+                    for word in row:
+                        center = (word['x0'] + word['x1']) / 2
+                        amount = _clean_numeric_token(word['text'])
+                        if amount is None or center < column_headers['debit'] - 25:
+                            continue
+                        if center < debit_credit_cut:
+                            amounts['debit'] = abs(amount)
+                        elif center < credit_balance_cut:
+                            amounts['credit'] = abs(amount)
+                        else:
+                            amounts['balance'] = amount
+                    if len(amounts) >= 2:
+                        txns[-1].update(amounts)
+        return txns
+
+    for pno, words in enumerate(page_words, start=1):
+        if not words:
+            continue
+        words.sort(key=lambda w: (round(w['top'] / 3), w['x0']))
+        rows, current, cy = [], [], None
+        for w in words:
+            if cy is None or abs(w['top'] - cy) <= 3:
+                current.append(w)
+                cy = cy if cy is not None else w['top']
+            else:
+                rows.append(current)
+                current = [w]
+                cy = w['top']
+        if current:
+            rows.append(current)
+        for row in rows:
+            row.sort(key=lambda w: w['x0'])
+            parts = [w['text'] for w in row]
+            if not parts:
+                continue
+            parsed = _parse_statement_row(parts)
+            if not parsed:
+                if txns and parts:
+                    txns[-1]['description'] = (txns[-1].get('description', '') + ' ' + ' '.join(parts)).strip()
+                continue
+            txns.append({
+                'txn_date': parsed['txn_date'],
+                'description': parsed['description'],
+                'credit': parsed['credit'],
+                'debit': parsed['debit'],
+                'balance': parsed['balance'],
+                'source_row': f'p{pno}',
+            })
+    if not txns:
+        has_selectable_text = any(page_words)
+        if not has_selectable_text:
+            raise ValueError(
+                'No readable statement text was found, even after OCR. '
+                'Check the scan quality and page orientation, or upload an Excel/CSV export.'
+            )
     return txns
 
 
@@ -3108,6 +3244,18 @@ def _aggregate_monthly_summary(txns: list) -> list:
     return months
 
 
+_XML_ILLEGAL_CHARACTERS = re.compile(
+    r'[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]'
+)
+
+
+def _append_excel_row(ws, values):
+    ws.append([
+        _XML_ILLEGAL_CHARACTERS.sub('', value) if isinstance(value, str) else value
+        for value in values
+    ])
+
+
 def _build_workbook(txns, months, issues, out_path, source_filename='statement'):
     wb = Workbook()
     navy = '102235'
@@ -3152,7 +3300,11 @@ def _build_workbook(txns, months, issues, out_path, source_filename='statement')
     ws['A1'].alignment = Alignment(vertical='center')
     ws.row_dimensions[1].height = 38
     ws.merge_cells('A2:J2')
-    ws['A2'] = f'Source file: {os.path.basename(str(source_filename or "statement"))}   •   Generated {datetime.now():%d %b %Y}'
+    safe_source_filename = _XML_ILLEGAL_CHARACTERS.sub(
+        '',
+        os.path.basename(str(source_filename or "statement")),
+    )
+    ws['A2'] = f'Source file: {safe_source_filename}   •   Generated {datetime.now():%d %b %Y}'
     ws['A2'].font = Font(name='Aptos', size=10, italic=True, color=muted)
     ws['A2'].alignment = Alignment(vertical='center')
     ws.row_dimensions[2].height = 24
@@ -3210,7 +3362,7 @@ def _build_workbook(txns, months, issues, out_path, source_filename='statement')
         ws.cell(monthly_header_row, column, heading)
     style_table_header(ws, monthly_header_row)
     for m in months:
-        ws.append([
+        _append_excel_row(ws, [
             m['month'],
             m['total_credits'],
             m['total_debits'],
@@ -3254,7 +3406,7 @@ def _build_workbook(txns, months, issues, out_path, source_filename='statement')
     ws.append(transaction_headers)
     style_table_header(ws, 1)
     for t in txns:
-        ws.append([
+        _append_excel_row(ws, [
             t['txn_date'], t['description'],
             t['credit'] if t['credit'] is not None else Decimal('0.00'),
             t['debit'] if t['debit'] is not None else Decimal('0.00'),
@@ -3277,12 +3429,17 @@ def _build_workbook(txns, months, issues, out_path, source_filename='statement')
     ws.print_area = f'A1:K{max(1, ws.max_row)}'
 
     ws = wb.create_sheet('Validation')
-    ws.append(['Severity', 'Rule', 'Message', 'Source Row'])
+    _append_excel_row(ws, ['Severity', 'Rule', 'Message', 'Source Row'])
     style_table_header(ws, 1)
     for issue in issues:
-        ws.append([issue['severity'], issue['rule_id'], issue['message'], issue.get('source_row', '')])
+        _append_excel_row(ws, [
+            issue['severity'],
+            issue['rule_id'],
+            issue['message'],
+            issue.get('source_row', ''),
+        ])
     if not issues:
-        ws.append(['INFO', 'NO_ISSUES', 'No issues detected.', ''])
+        _append_excel_row(ws, ['INFO', 'NO_ISSUES', 'No issues detected.', ''])
     ws.auto_filter.ref = f'A1:D{ws.max_row}'
     for row in range(2, ws.max_row + 1):
         severity = str(ws.cell(row, 1).value).lower()
