@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -15,12 +16,13 @@ from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlencode, urlsplit
 
 import pdfplumber
 import pikepdf
 import pypdfium2 as pdfium
 from cachetools import TTLCache
-from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -44,6 +46,228 @@ if not logger.handlers:
 logger.propagate = False
 _jobs: TTLCache = TTLCache(maxsize=1000, ttl=JOB_TTL_SECONDS)
 _workdirs: dict[str, str] = {}
+_sessions: dict[str, float] = {}
+SESSION_TTL_SECONDS = 8 * 60 * 60
+LOGIN_USERNAME = os.getenv("LEDGERLY_USERNAME", "admin")
+LOGIN_PASSWORD = os.getenv("LEDGERLY_PASSWORD", "ledgerly123")
+SESSION_COOKIE = "ledgerly_session"
+PWA_ASSET_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+PWA_ICON_FILES = {
+    "icon-192.png": os.path.join(PWA_ASSET_DIRECTORY, "icons", "icon-192.png"),
+    "icon-512.png": os.path.join(PWA_ASSET_DIRECTORY, "icons", "icon-512.png"),
+}
+PWA_PUBLIC_PATHS = {
+    "/manifest.webmanifest",
+    "/service-worker.js",
+    "/offline.html",
+    "/icons/icon-192.png",
+    "/icons/icon-512.png",
+}
+
+
+def _session_is_valid(token: str | None) -> bool:
+    if not token:
+        return False
+    expires_at = _sessions.get(token)
+    if expires_at is None:
+        return False
+    if expires_at <= time.time():
+        _sessions.pop(token, None)
+        return False
+    return True
+
+
+def _safe_next_path(value: str | None) -> str:
+    if not value:
+        return "/"
+    parsed = urlsplit(value)
+    if (
+        "\\" in value
+        or any(ord(character) < 0x20 for character in value)
+        or parsed.scheme
+        or parsed.netloc
+        or not parsed.path.startswith("/")
+        or parsed.path.startswith("//")
+    ):
+        return "/"
+    return value
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    now = time.time()
+    for token, expires_at in list(_sessions.items()):
+        if expires_at <= now:
+            _sessions.pop(token, None)
+
+    if request.url.path in PWA_PUBLIC_PATHS:
+        return await call_next(request)
+    if request.url.path in {"/login", "/auth/login"}:
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    if _session_is_valid(request.cookies.get(SESSION_COOKIE)):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    if request.url.path == "/api" or request.url.path.startswith("/api/"):
+        return JSONResponse(
+            {"detail": "Authentication required."},
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    destination = request.url.path
+    if request.url.query:
+        destination = f"{destination}?{request.url.query}"
+    return RedirectResponse(
+        url=f"/login?{urlencode({'next': destination})}",
+        status_code=303,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _login_response(error: str | None = None, next_path: str = "/") -> HTMLResponse:
+    error_html = f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
+    content = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0f5132">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Ledgerly">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <title>Sign in — Ledgerly</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{ min-height: 100vh; margin: 0; display: grid; place-items: center; padding: 24px; color: #fff; background: linear-gradient(135deg, rgba(7, 24, 17, .68), rgba(11, 42, 30, .35)), url("https://res.cloudinary.com/dwpr0xrjq/image/upload/v1739686275/6d2d989c310abe67877ee53b4b600716_rnuws1.jpg") center / cover no-repeat fixed; font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }}
+    .login-card {{ width: min(100%, 420px); padding: 36px; border: 1px solid rgba(255, 255, 255, .38); border-radius: 20px; background: rgba(255, 255, 255, .16); box-shadow: 0 24px 70px rgba(0, 0, 0, .3), inset 0 1px 0 rgba(255, 255, 255, .28); backdrop-filter: blur(22px) saturate(145%); -webkit-backdrop-filter: blur(22px) saturate(145%); }}
+    .brand {{ display: flex; align-items: center; gap: 12px; margin-bottom: 30px; color: #fff; }}
+    .brand img {{ width: 42px; height: 42px; object-fit: contain; }}
+    .brand strong {{ font: 700 27px "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; }}
+    h1 {{ margin: 0 0 7px; font: 700 30px "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; letter-spacing: -.03em; }}
+    .intro {{ margin: 0 0 26px; color: rgba(255, 255, 255, .82); }}
+    label {{ display: block; margin: 16px 0 7px; color: rgba(255, 255, 255, .94); font-size: 14px; font-weight: 650; }}
+    input {{ width: 100%; min-height: 48px; padding: 11px 13px; border: 1px solid rgba(255, 255, 255, .42); border-radius: 9px; color: #fff; background: rgba(255, 255, 255, .14); font: inherit; }}
+    input::placeholder {{ color: rgba(255, 255, 255, .7); }}
+    input:focus {{ outline: 3px solid rgba(255, 255, 255, .24); border-color: rgba(255, 255, 255, .8); }}
+    button {{ width: 100%; min-height: 48px; margin-top: 24px; border: 0; border-radius: 10px; color: #fff; background: #0f5132; font: inherit; font-size: 15px; font-weight: 650; cursor: pointer; }}
+    button:hover {{ background: #146c43; }}
+    .error {{ margin: 16px 0 0; color: #b3261e; font-size: 14px; }}
+    .footnote {{ margin: 22px 0 0; color: rgba(255, 255, 255, .72); font-size: 12px; text-align: center; }}
+    @supports not (backdrop-filter: blur(1px)) {{ .login-card {{ background: rgba(18, 38, 29, .92); }} }}
+    @media (max-width: 480px) {{ .login-card {{ padding: 28px 22px; }} }}
+  </style>
+</head>
+<body>
+  <main class="login-card">
+    <div class="brand"><img src="{LOGO_URL}" alt=""><strong>Ledgerly</strong></div>
+    <h1>Welcome back</h1>
+    <p class="intro">Sign in to access your statement workspace.</p>
+    <form method="post" action="/auth/login">
+      <input type="hidden" name="next" value="{html.escape(next_path, quote=True)}">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      {error_html}
+      <button type="submit">Sign in</button>
+    </form>
+    <p class="footnote">Install with Share → Add to Home Screen on iPhone/iPad, or your browser's Install option on desktop.</p>
+  </main>
+</body>
+</html>"""
+    response = HTMLResponse(content, headers={"Cache-Control": "no-store"})
+    return response
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request, next: str = "/"):
+    if _session_is_valid(request.cookies.get(SESSION_COOKIE)):
+        return RedirectResponse(_safe_next_path(next), status_code=303)
+    return _login_response(next_path=_safe_next_path(next))
+
+
+@app.post("/auth/login")
+async def authenticate(
+    request: Request,
+    username: str = Form(...),
+    password: str = Form(...),
+    next: str = Form(default="/"),
+):
+    username_matches = secrets.compare_digest(username.encode("utf-8"), LOGIN_USERNAME.encode("utf-8"))
+    password_matches = secrets.compare_digest(password.encode("utf-8"), LOGIN_PASSWORD.encode("utf-8"))
+    if not (username_matches and password_matches):
+        response = _login_response("Incorrect username or password.", _safe_next_path(next))
+        response.status_code = 401
+        return response
+
+    token = secrets.token_urlsafe(32)
+    _sessions[token] = time.time() + SESSION_TTL_SECONDS
+    response = RedirectResponse(_safe_next_path(next), status_code=303)
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        path="/",
+    )
+    return response
+
+
+@app.post("/auth/logout")
+async def logout(request: Request):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        _sessions.pop(token, None)
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax")
+    return response
+
+
+@app.get("/manifest.webmanifest")
+async def pwa_manifest():
+    return FileResponse(
+        os.path.join(PWA_ASSET_DIRECTORY, "manifest.webmanifest"),
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/service-worker.js")
+async def pwa_service_worker():
+    return FileResponse(
+        os.path.join(PWA_ASSET_DIRECTORY, "service-worker.js"),
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/offline.html")
+async def pwa_offline_page():
+    return FileResponse(
+        os.path.join(PWA_ASSET_DIRECTORY, "offline.html"),
+        media_type="text/html",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/icons/{icon_name}")
+async def pwa_icon(icon_name: str):
+    icon_path = PWA_ICON_FILES.get(icon_name)
+    if not icon_path:
+        raise HTTPException(404, "Icon not found.")
+    return FileResponse(
+        icon_path,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 class PasswordRequired(Exception):
@@ -235,8 +459,13 @@ BASE_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f5132">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Ledgerly">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/icon-192.png">
 <title>Ledgerly — {title}</title>
 <style>
   :root {{
@@ -260,6 +489,13 @@ BASE_HTML = """<!doctype html>
   .brand img {{ height:34px; width:auto; display:block; }}
   .brand .name {{ font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif; font-size:22px; font-weight:700; }}
   .brand .tag {{ color:var(--muted); font-size:13px; margin-left:6px; padding-left:10px; border-left:1px solid var(--line); }}
+  .logout-form {{ margin-left:auto; }}
+  .logout-btn {{ min-height:38px; padding:8px 13px; border:1px solid var(--line-2); border-radius:9px; color:var(--green); background:#fff; font:600 13px ui-sans-serif,system-ui,sans-serif; cursor:pointer; }}
+  .logout-btn:hover {{ background:var(--green-tint); }}
+  .pwa-install-btn {{ min-height:38px; padding:8px 13px; border:1px solid var(--green-2); border-radius:9px; color:#fff; background:var(--green); font:600 13px ui-sans-serif,system-ui,sans-serif; cursor:pointer; }}
+  .pwa-install-btn:hover {{ background:var(--green-2); }}
+  .pwa-install-btn[hidden] {{ display:none; }}
+  @media (max-width:420px) {{ .header-inner {{ gap:8px; }} .brand {{ gap:6px; }} .brand img {{ height:30px; }} .brand .name {{ font-size:19px; }} .logout-btn,.pwa-install-btn {{ padding:7px 8px; font-size:11px; }} }}
     .app-sidebar {{ position:fixed; z-index:15; top:60px; bottom:0; left:0; width:224px; padding:26px 16px 18px; background:#fff; border-right:1px solid var(--line); display:flex; flex-direction:column; transform:translateX(-100%); transition:transform .2s ease,box-shadow .2s ease; box-shadow:none; }}
     body.menu-open .app-sidebar {{ transform:translateX(0); box-shadow:var(--shadow); }}
     body.menu-open::before {{ content:""; position:fixed; z-index:14; inset:60px 0 0; background:rgba(12,24,17,.28); }}
@@ -550,6 +786,7 @@ BASE_HTML = """<!doctype html>
     .app-page:not(.dashboard-page) .header-inner {{ max-width:1320px; }}
     .app-page:not(.dashboard-page) .menu-toggle {{ color:#54e4e0; background:rgba(13,21,34,.78); border-color:var(--line); transition:border-color .2s ease,box-shadow .2s ease; }}
     .app-page:not(.dashboard-page) .menu-toggle:hover {{ border-color:rgba(84,228,224,.45); box-shadow:0 0 22px rgba(84,228,224,.1); }}
+    .app-page:not(.dashboard-page) .pwa-install-btn {{ color:#071318; background:linear-gradient(135deg,#83f2dd,#58d5d9); border-color:rgba(125,244,229,.48); }}
     .app-page:not(.dashboard-page) .brand,.app-page:not(.dashboard-page) h1,.app-page:not(.dashboard-page) h2,.app-page:not(.dashboard-page) h3 {{ color:var(--ink); }}
     .app-page:not(.dashboard-page) .brand img {{ filter:brightness(1.35) saturate(1.15) drop-shadow(0 0 8px rgba(84,228,224,.18)); }}
     .app-page:not(.dashboard-page) .brand .name {{ font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; letter-spacing:-.04em; }}
@@ -638,6 +875,10 @@ BASE_HTML = """<!doctype html>
       <span class="name">Ledgerly</span>
       <span class="tag">bank statement → validated Excel</span>
     </a>
+    <form class="logout-form no-print" method="post" action="/auth/logout">
+      <button class="logout-btn" type="submit">Sign out</button>
+    </form>
+    <button class="pwa-install-btn no-print" id="pwa-install" type="button" aria-label="Install Ledgerly" hidden>Install</button>
   </div>
 </header>
 <aside class="app-sidebar" id="app-sidebar">
@@ -684,6 +925,30 @@ BASE_HTML = """<!doctype html>
         window.hidePageLoader = hidePageLoader;
         window.addEventListener('load', hidePageLoader, {{ once: true }});
         window.addEventListener('pageshow', hidePageLoader);
+        if ('serviceWorker' in navigator) {{
+            window.addEventListener('load', () => {{
+                navigator.serviceWorker.register('/service-worker.js')
+                    .catch(error => console.error('Ledgerly could not register its offline support:', error));
+            }}, {{ once: true }});
+        }}
+        let deferredInstallPrompt = null;
+        const installButton = document.getElementById('pwa-install');
+        window.addEventListener('beforeinstallprompt', event => {{
+            event.preventDefault();
+            deferredInstallPrompt = event;
+            if (installButton) installButton.hidden = false;
+        }});
+        installButton?.addEventListener('click', async () => {{
+            if (!deferredInstallPrompt) return;
+            await deferredInstallPrompt.prompt();
+            await deferredInstallPrompt.userChoice;
+            deferredInstallPrompt = null;
+            installButton.hidden = true;
+        }});
+        window.addEventListener('appinstalled', () => {{
+            deferredInstallPrompt = null;
+            if (installButton) installButton.hidden = true;
+        }});
         const welcomeDialog = document.getElementById('first-entry-dialog');
         const welcomeDismissalKey = 'ledgerly:first-entry-intro-dismissed';
         let welcomeWasDismissed = false;
